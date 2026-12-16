@@ -52,11 +52,16 @@ This fork (`YogySK/dxlAPRS`) adds extended JSON output fields for the YogyTracke
 - New opt-in AFC for FM sondes, designed for ~1 s bursts (RS41) and short bursts (M10/M20) as well as
   continuous sondes; details, options and output formats in `doc/BURST-AFC.md`
 - `-b 1` all `f` lines (except token `b0`), `-b 2` only lines with token `b1` (pilot); suffix `v` = event lines
-- Without `-b` sdrtst is bit-exact with the previous binary (classic AFC, DDS grid, all outputs)
+- Without `-b` sdrtst is bit-exact with the previous binary (classic AFC, DDS grid, all outputs) and runs
+  the unchanged classic channel loop (same CPU)
 - Exact-Hz 32-bit NCO on burst-AFC lines (no DDS-grid floor), AFC column = window ±kHz
 - One frequency estimate per burst from a wide "analysis tap" of the IF filter (acquires anywhere in
   the window from one burst), NCO moves only between bursts, holds through silence, stationary CW
   spurs learned and masked, analysis-tap images blacklisted, stationary non-sonde emitters released
+- Each channel owns its window: a sonde in the adjacent channel or a stronger one just outside the window
+  neither captures nor blocks the AFC
+- Freezes on dead input (an rtl_tcp bridge's stall filler, zeros) or a collapsed noise level and resumes
+  with the loop state it had when real IQ returns
 - sdrcfg tokens `b0|b1`, `h<±Hz>` (learned home), `t<L|S|C>` (class hint); old binaries ignore them
 - `-v`: `<rssi>dB:<medmed> <kHz>/<Hz><I|A|L|H>`; watermark `a` in real kHz (sondeudp/sondemod unchanged)
 
@@ -85,3 +90,6 @@ The MEISEI/IMS100 decoder may have additional PTU fields that could be extracted
 - Bounded drift extrapolation during HOLD (only if field data show a benefit)
 - Burst detector as "signal present" status / squelch for parked scanner slots; spectrum export
 - Check the M10/M20 spectrum and deviation on a recording (sets the shape-gate margins)
+- Measure the `-b` CPU on the R5C (Cortex-A55); on x86 `-b 1` is about 1.15 x the classic binary at
+  2.048 MS/s with 5 channels
+- miri_tcp_bridge: report device stalls explicitly (sdrtst now detects the repeated-sample filler)

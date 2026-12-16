@@ -8,7 +8,8 @@ automatically, also for ~1 s bursts (RS41), never lock onto noise or narrow CW s
 own after signal loss, and need no per-sonde manual tuning.
 
 Without `-b` nothing changes: sdrtst is bit-exact with the previous binary at every sample rate
-(the classic AFC, the DDS grid and all outputs).
+(the classic AFC, the DDS grid and all outputs), and the legacy channel loop is the previous code, so it
+also costs the same CPU. Burst-AFC channels run in their own functions (`finechannels()` in `sdr.c`).
 
 ## Enabling
 
@@ -67,18 +68,23 @@ Example: `f 403.500 10 0 0 12000 b1 tS`.
   - `line f= hw= snr=` / `line- f=`: stationary narrow line learned / forgotten (`f` relative to the
     nominal)
   - `blacklist f= s=`, `ignore …`, `hold afc=`, `idle afc=`, `static f= …`, `static- f= …`
+  - `vl= vr=` at the end of an `eval`: the estimate's region was cut toward a neighbouring hump (see
+    step 6 below; ±99999 = not cut on that side)
+  - `freeze in=dead|collapsed st= afc=` / `thaw frozen=<s> st= afc=`: dead or collapsed input (step 9);
+    `rebase frozen=` / `rebased n0=`: a collapse that lasted 30 s was taken as a real level step
   - Bench only: env `BAFC_SHAPE=<blocks>` prints the measured/analytic idle noise shape once.
 
 ## How it works (short)
 
-1. **Fine NCO.** 32-bit phase accumulator in the 9 mixer loops. Classic lines use `(df+afc) << 21`,
-   which reproduces the old 11-bit table index sequence exactly (bit-exact).
-2. **Analysis tap.** For a burst-AFC line the IF IIR run of each output sample is split into m
-   sub-runs (same IIR state sequence, so the decoder audio is unchanged) and the IIR output is taken
-   after each, at f_a = m·r. The fractional part of each split point (up to one input sample of
-   timing jitter when iqrate/(m·r) is not an integer) is removed by linear interpolation toward the
-   next IIR output, whose increment g·(r3 − r2) is known from the filter state; without it the
-   jitter raised the noise floor near the band edge by up to +8 dB. f_a ≥ 2.25·(2W + 6 kHz) and |H(f_a)|² ≤ −50 dB (m ≤ 10). Examples: 2.048 MS/s, r 20 k,
+1. **Fine NCO.** A burst-AFC line runs its own copy of the mixer and IF IIR (the same filters as the
+   classic code) with a 32-bit phase accumulator indexing a 2048-entry table, one function call per
+   channel per IQ block. Classic lines run the unchanged classic loop.
+2. **Analysis tap.** For a burst-AFC line the IF IIR run of each output sample is cut m times
+   (same IIR state sequence, so the decoder audio is unchanged) and the IIR output is taken after
+   each cut, at f_a = m·r; the taps go to `bafc.c` once per IQ block. The fractional part of each cut
+   (up to one input sample of timing jitter when iqrate/(m·r) is not an integer) is removed by linear
+   interpolation toward the next IIR output, whose increment g·(r3 − r2) is known from the filter
+   state; without it the jitter raised the noise floor near the band edge by up to +8 dB. f_a ≥ 2.25·(2W + 6 kHz) and |H(f_a)|² ≤ −50 dB (m ≤ 10). Examples: 2.048 MS/s, r 20 k,
    W 10 → m 3 (60 kS/s, N 256, 234 Hz bins); W 18 → m 5 (100 kS/s, N 512); 10 MS/s, r 25 k:
    m 10 (250 kS/s, N 1024) for any W up to 52 kHz. Per-bin SNR is position-invariant over ±0.45·f_a, so a sonde
    anywhere in the window is measured from one burst.
@@ -88,15 +94,25 @@ Example: `f 403.500 10 0 0 12000 b1 tS`.
 4. **Lines.** Stationary narrow lines (CW spurs) are learned in blocks without a burst in progress
    (never inside the tracked sonde's hump) and masked everywhere, images ±f_a included. A strong
    unmapped spur that keeps the detector ON for 5 s without an accepted evaluation is learned from
-   ON blocks too (deadlock guard).
+   ON blocks too (deadlock guard), but only if it is hot in ≥ 97 % of them (a stationary CW; the
+   tones of a neighbour sonde whose bursts fill the gaps of the wanted one are not).
 5. **Bursts.** ON/OFF segmentation on the trimmed mean per-bin SNR of the window (or of the locked
-   hump), fragments within 25 ms merged. One estimate per burst: centroid of the strongest hump in
-   the accumulated per-bin SNR spectrum over 2 × OBW80 (≥ 9 kHz), CW-like lines (> 30× the local
-   median) clipped, masked lines filled from their mirror about the NCO.
-6. **Gates.** Duration ≥ 25 ms, hump SNR ≥ 0 dB (−3 dB when tracking), OBW80 2–30 kHz, 3-bin share
-   ≤ 0.8 (CW ≈ 1), inside the window (+0.5 kHz when acquiring, + the lock band when confirming or
-   tracking; the NCO itself never leaves ±W), not blacklisted.
-7. **Loop.** IDLE → (accepted burst) jump to the estimate → ACQUIRE → the next burst confirms →
+   hump), never beyond ±(W + 2 kHz), fragments within 25 ms merged. One estimate per burst: centroid
+   of the picked hump in the accumulated per-bin SNR spectrum over 2 × OBW80 (≥ 9 kHz), CW-like lines
+   (> 30× the local median) clipped, masked lines filled from their mirror about the NCO.
+6. **Spectral ownership.** A channel owns its window ±W. The hump pick takes the highest local
+   maximum of the 3 kHz boxcar spectrum that lies in the window (+ the G5 margin) and stands out by
+   ≥ 20 % of its height (topographic prominence), so the skirt of a stronger hump outside the window
+   never wins. Centroid, OBW80 and hump SNR stop at the valley toward a neighbouring hump (another
+   prominent maximum ≥ 15 % of the picked one, ≥ 3.5 kHz away, valley ≤ 40 % of the lower peak); a
+   sonde's own structure is no neighbour (RS41: two boxcar peaks ±1.1 kHz over a 0.70 dip). Toward a
+   hump beyond the window with no such valley the region ends where that hump starts to dominate
+   (> 1.5 × the picked peak), at the latest at the window edge.
+7. **Gates.** Duration ≥ 25 ms, hump SNR ≥ 0 dB (−3 dB when tracking), OBW80 2–16 kHz (real sondes:
+   RS41 5 kHz, M20-like ±4 kHz FSK ≤ 9.4 kHz), 3-bin share ≤ 0.8 (CW ≈ 1), inside the window
+   (+0.5 kHz when acquiring, + the lock band when confirming or tracking; the NCO itself never leaves
+   ±W), not blacklisted.
+8. **Loop.** IDLE → (accepted burst) jump to the estimate → ACQUIRE → the next burst confirms →
    LOCKED (α 0.5 per burst for bursty, 0.3 per 0.5 s for continuous signals) → no accepted burst for
    5 s → HOLD (frozen; any accepted burst re-acquires; after 20 min slow return to home). The NCO
    moves only after a burst has ended or at a segment boundary of a continuous signal: never inside a
@@ -104,7 +120,14 @@ Example: `f 403.500 10 0 0 12000 b1 tS`.
    images). In ACQUIRE a clearly weaker burst elsewhere (−3 dB) does not displace the jump target.
    A continuous lock that stays within ±1 dB / ±100 Hz (30 s means) for 20 min is released as a
    stationary emitter and masked until its level changes by 3 dB.
-8. **Class.** From the burst durations: S < 0.35 s ≤ L < 1.2 s ≤ C (lock band ±1500/±800/±1000 Hz).
+9. **Dead or collapsed input.** `sdr.c` flags an IQ block whose samples repeat (≥ 90 % of every 8th
+   pair equal: an rtl_tcp bridge's pacing filler during a device stall, or zeros). Such blocks, and
+   blocks whose mean per-bin power falls below −8 dB of the learned noise level, are frozen: nothing
+   is learned (noise level, lines, noise shape), a burst cut by the stall is dropped, nothing is
+   evaluated and the loop clock stops, so every timer, hold and blacklist entry resumes where it was
+   when real IQ returns. A collapse that is not a dead input and lasts 30 s is taken as a real level
+   step (gain change): the noise level is relearned (~0.8 s) and operation continues.
+10. **Class.** From the burst durations: S < 0.35 s ≤ L < 1.2 s ≤ C (lock band ±1500/±800/±1000 Hz).
 
 Constants are fixed in `bafc.c` (one bench tuning pass, documented at each constant). The only
 per-channel number is the window W.
@@ -117,7 +140,16 @@ per-channel number is the window W.
 | M10, M20, LMS6, MRZ, unknown | 10 kHz | 18 kHz |
 | 10 MS/s pilot (one wide channel) | — | 25 kHz (m is 10 for any W ≤ 54, so a wider window costs nothing) |
 
-Two channels of one sdrtst must not overlap: |f_i − f_j| ≥ W_i + W_j.
+Two channels of one sdrtst must not overlap: |f_i − f_j| ≥ W_i + W_j. At that spacing two sondes on
+their nominal frequencies stay separate (each channel looks at its window + 2 kHz only); a neighbour
+nearer than about 8 kHz to the wanted sonde (RS41) cannot be separated by any spectral estimate.
+
+## CPU
+
+x86-64 (WSL, gcc 12 -O2), 2.048 MS/s, 5 channels W 10, squelch 0 (burst-AFC channels never sleep):
+`-b 1` costs about 1.15 × the classic binary (fine NCO and tap about +4 %, analysis about +11 %); without
+`-b` the cost is unchanged. 10 MS/s, one channel W 25: see the commit message. Not yet measured on the
+R5C (Cortex-A55).
 
 ## Known limits
 
@@ -129,5 +161,12 @@ Two channels of one sdrtst must not overlap: |f_i − f_j| ≥ W_i + W_j.
 - A non-sonde FSK burster inside the window can be acquired (decoder/CRC confirmation is a later
   step).
 - The centroid carries the frame's data bias (RS41: about −20…−40 Hz).
+- A stronger sonde just outside the window (or in the adjacent channel, nearer than its nominal)
+  biases the estimate of the wanted one inward by up to about 1.5 kHz (the region ends where the
+  stronger hump dominates); decoding is not affected on the bench.
+- After a real drop of the noise level by more than 8 dB (gain change) the AFC is frozen for 30 s
+  before it relearns the level.
+- A dead input that is not constant (e.g. a stalled source sending low-level garbage) is caught only
+  by the −8 dB collapse test.
 
 Bench evidence and the full acceptance results: commit message of the commit that added this file.

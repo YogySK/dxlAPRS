@@ -19,6 +19,7 @@ struct bafc_CH;
 
 extern int bafc_mode;      /* 0 legacy (no -b), 1 all f lines, 2 only b1 lines */
 extern int bafc_verbose;   /* 1: BAFC event lines on stderr (-b 1v / -b 2v) */
+extern int bafc_deadin;    /* set by sdr.c per IQ block: 1 = constant (dead) input */
 
 struct bafc_CFG {
    uint32_t hz;            /* channel frequency, Hz (pool key, printed) */
@@ -43,10 +44,10 @@ extern void bafc_setup(struct bafc_CH *, const struct bafc_CFG *);
 extern float bafc_afchz(const struct bafc_CH *);
 /* analysis tap decimation m (tap rate = m x output rate), 0 = no tap */
 extern int bafc_m(const struct bafc_CH *);
-/* the m analysis samples of one output sample; n = output sample index
-   (stream clock) */
-extern void bafc_tapn(struct bafc_CH *, const float re[], const float im[], int m,
-                uint64_t n);
+/* cnt analysis samples (interleaved re, im), m per output sample, the first
+   one belonging to output sample n0 (stream clock) */
+extern void bafc_tapn(struct bafc_CH *, const float iq[], int cnt, int m,
+                uint64_t n0);
 /* the NCO increment actually changed (called by sdr.c) */
 extern void bafc_ncomoved(struct bafc_CH *);
 /* state letter for -v: I idle, A acquire, L locked, H hold */

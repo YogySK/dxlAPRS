@@ -47,6 +47,7 @@
 
 int bafc_mode = 0;
 int bafc_verbose = 0;
+int bafc_deadin = 0;
 
 #define POOLSZ 64
 #define MINN 64
@@ -86,6 +87,10 @@ int bafc_verbose = 0;
 #define SEG_S 0.5               /* class C (or hint C): every 0.5 s */
 #define LINE_K 4.0f             /* line bin: G > 4 N0 H (+6 dB) */
 #define LINE_PERSIST 0.7f       /* hot in >= 70 % of OFF updates ... */
+/* deadlock guard (ON blocks): only a line that is hot nearly all the time.
+   0.7 learned the discrete tones of a neighbour's RS41 whose bursts filled
+   the gaps of the wanted one (duty <= ~85 %); a stationary CW is at 1.0 */
+#define LINE_PERSIST_STUCK 0.97f
 #define LINE_TAU_S 2.0f         /* ... over ~2 s of OFF time */
 #define LINE_FORGET_S 60.0
 #define LINE_CORE 5             /* -20 dB core <= 5 bins (Hann CW: 3-4) */
@@ -99,7 +104,11 @@ int bafc_verbose = 0;
    band; the jump target and the NCO are clamped to +-W */
 #define G5_ACQ_HZ 500.0f
 #define OBW_MIN 2000.0f         /* G4 */
-#define OBW_MAX 30000.0f
+/* OBW80 of real sondes on the bench: RS41 4.9-5.0 kHz (CNR 6-40), M20-like
+   +-4 kHz deviation up to 9.4 kHz. 16 kHz keeps a margin for wider sondes
+   and rejects broad noise-shaped humps (verifier: phantom estimates on dead
+   input had 14-24 kHz; the design's 30 kHz let them through) */
+#define OBW_MAX 16000.0f
 #define SHARE3_MAX 0.8f
 #define OBWC_DEF 12000.0f       /* centroid window until OBW80 is measured */
 /* centroid window = OBWC_MUL x OBW80, at least 9 kHz: the whole hump. Bench
@@ -122,6 +131,35 @@ int bafc_verbose = 0;
 #define STUCK_S 5.0
 #define OBWC_MAX 24000.0f
 #define BOX_HZ 3000.0f          /* hump pick smoothing */
+/* Spectral ownership (verifier, 2026-12-16: adjacent channels 10 kHz apart
+   with W 5 walked toward each other and both settled on the shared edge; a
+   20 dB stronger sonde 2 kHz outside the window captured the AFC at the
+   window edge). A channel owns its window +-W:
+   - the burst detector looks at +-(W + DET_EDGE) only (it was +-(W + OBW_c/2),
+     up to +-(W + 12 kHz), so a neighbour channel's sonde started and merged
+     bursts here); a neighbour at its nominal (|fi-fj| >= Wi+Wj) stays out;
+   - the hump pick takes only a local maximum of the 3 kHz boxcar that lies in
+     the window (+ the G5 margin) and stands out by PROM_K of its height
+     (topographic prominence), so the skirt of a stronger hump outside the
+     window never wins; toward a hump whose peak lies outside the window (and
+     NEIGH_SEP away) with no deep valley in between, the estimate's region
+     ends where that hump starts to dominate (bx > DOM_K x the picked peak),
+     at the latest at the window edge (+ the G5 margin);
+   - centroid, OBW80 and hump SNR stop at the valley toward any neighbouring
+     hump (another prominent local maximum >= NEIGH_K of the picked one,
+     >= SIG_K sigma of the boxcar noise, >= NEIGH_SEP away, with a valley
+     between them <= VAL_K of the lower peak), so a second sonde close by
+     neither pulls the estimate nor inflates OBW80 (and with it the centroid
+     window). A sonde's own structure is no neighbour: the RS41's tones at
+     +-2.4 kHz give two boxcar peaks +-1.1 kHz with a 0.70 dip, the M20-like
+     +-4 kHz FSK side bumps at +-3.5 kHz over a 0.77 dip (bench, CNR 15-25) */
+#define DET_EDGE_HZ 2000.0f
+#define PROM_K 0.2f
+#define NEIGH_K 0.15f
+#define NEIGH_SEP 3500.0f
+#define VAL_K 0.4f
+#define DOM_K 1.5f
+#define SIG_K 4.0f
 #define BL_HZ 1500.0f           /* G6 blacklist +-1.5 kHz for 120 s */
 #define BL_S 120.0
 #define CONF_S 3.0              /* ACQUIRE: revert if not confirmed in 3 s */
@@ -147,6 +185,22 @@ int bafc_verbose = 0;
 #define UNUSED_S 600.0          /* unbound pool entries kept 10 min */
 #define RATE_S 60.0             /* drift-rate window (report only) */
 #define RATE_CLAMP 30.0f        /* Hz/s */
+/* Dead or collapsed input (verifier, 2026-12-16): the bridge's pacing filler
+   repeats the last IQ pair during a device stall. N0 then fell 15-18 dB, the
+   leftover spectrum (IIR truncation, NCO tone) did not match the noise shape,
+   the detector stayed ON and phantom estimates passed every gate: jumps,
+   locks and blacklist entries on nothing, the sonde held off-tune after the
+   input returned. Now a block is frozen (no noise/line/shape learning, no
+   segmentation, no evaluation, the loop clock stops: every timer, hold and
+   blacklist resumes where it was) when sdr.c flags the IQ block as constant
+   (bafc_deadin) or when its mean per-bin power falls below COLL_LVL x the
+   learned noise level (-8 dB; a noise block is 1 +- 0.07). A collapse that
+   is not a dead input and lasts COLL_MAX_S is taken as a real level change
+   (gain step): the noise level is relearned over REBASE_BLK blocks without
+   detection, then normal operation */
+#define COLL_LVL 0.158f
+#define COLL_MAX_S 30.0
+#define REBASE_BLK 192
 
 enum { ST_I, ST_A, ST_L, ST_H };
 enum { CL_U, CL_S, CL_L, CL_C };
@@ -174,7 +228,7 @@ struct bafc_CH {
    /* buffers (one allocation) */
    float *mem;
    float *xr, *xi, *wr, *wi, *win, *hsh, *hsh0, *hsig, *radp;
-   float *A, *G, *ind, *S, *P, *Q, *Qd, *Qr, *tmp, *pend, *inv;
+   float *A, *G, *ind, *S, *P, *Q, *Qd, *Qr, *tmp, *pend, *inv, *bx;
    unsigned char *mask;
    int fill;
    /* noise */
@@ -209,9 +263,15 @@ struct bafc_CH {
    float obw[NHIST];
    int nobw, wobw;
    float obwc, rate, lastdur;
+   /* freeze (dead / collapsed input) */
+   int blkdead;                /* a sample of this block came from a dead IQ block */
+   int frz;                    /* frozen */
+   int rebase;                 /* blocks left of relearning the noise level */
+   double tfrz;                /* total frozen time: the loop clock stops */
+   double frzt, frzcoll;       /* this freeze: frozen time, of it collapsed (not dead) */
    /* clock */
    uint64_t n;
-   double now;
+   double now;                 /* loop clock: stream time minus frozen time */
 };
 
 static struct bafc_CH pool[POOLSZ];
@@ -266,7 +326,7 @@ static float median(float *a, int n)
 
 /* ------------------------------------------------------------------- FFT */
 
-static float fcos[11][MAXN/2], fsin[11][MAXN/2];
+static float fcos[11][MAXN], fsin[11][MAXN];
 static uint16_t frev[11][MAXN];
 static char fok[11];
 
@@ -281,7 +341,7 @@ static void fftprep(int L)
 {
    int N = 1<<L, i, j, k;
    if (fok[L]) return;
-   for (i = 0; i<N/2; i++) {
+   for (i = 0; i<N; i++) {
       fcos[L][i] = (float)cos(2.0*M_PI*i/N);
       fsin[L][i] = (float)sin(2.0*M_PI*i/N);
    }
@@ -294,8 +354,11 @@ static void fftprep(int L)
 }
 
 /* windowed forward complex FFT, X[k] = sum w[n] x[n] exp(-j 2pi k n / N),
-   N >= 4 (power of 2); the window product is scattered to the bit-reversed
-   positions, stages 1-2 need no multiplications */
+   N >= 8 (power of 2). The window product is scattered to the bit-reversed
+   positions; stages 1-2 are one 4-point pass without multiplications; then
+   two radix-2 stages (len, 2 len) per pass as one radix-2^2 butterfly with
+   3 complex multiplications per 4 points (b W^2k, c W^k, d W^3k, W of the
+   second stage) instead of 4; a single radix-2 stage ends an odd count */
 static void fftw(const float *xr, const float *xi, const float *w, float *re,
                 float *im, int N)
 {
@@ -311,20 +374,39 @@ static void fftw(const float *xr, const float *xi, const float *w, float *re,
       re[j] = xr[i]*w[i];
       im[j] = xi[i]*w[i];
    }
-   for (i = 0; i<N; i += 2) {
-      float ar = re[i], ai = im[i], br = re[i+1], bi = im[i+1];
-      re[i] = ar+br; im[i] = ai+bi;
-      re[i+1] = ar-br; im[i+1] = ai-bi;
-   }
    for (i = 0; i<N; i += 4) {
-      float ar = re[i], ai = im[i], br = re[i+2], bi = im[i+2];
-      re[i] = ar+br; im[i] = ai+bi;
-      re[i+2] = ar-br; im[i+2] = ai-bi;
-      ar = re[i+1]; ai = im[i+1]; br = re[i+3]; bi = im[i+3];   /* x (-j) */
-      re[i+1] = ar+bi; im[i+1] = ai-br;
-      re[i+3] = ar-bi; im[i+3] = ai+br;
+      float a0r = re[i]+re[i+1], a0i = im[i]+im[i+1];
+      float a1r = re[i]-re[i+1], a1i = im[i]-im[i+1];
+      float b0r = re[i+2]+re[i+3], b0i = im[i+2]+im[i+3];
+      float b1r = re[i+2]-re[i+3], b1i = im[i+2]-im[i+3];
+      re[i] = a0r+b0r; im[i] = a0i+b0i;
+      re[i+2] = a0r-b0r; im[i+2] = a0i-b0i;
+      re[i+1] = a1r+b1i; im[i+1] = a1i-b1r;   /* + b1 x (-j) */
+      re[i+3] = a1r-b1i; im[i+3] = a1i+b1r;
    }
-   for (len = 8; len<=N; len <<= 1) {
+   for (len = 8; 2*len<=N; len <<= 2) {   /* stages len and 2 len */
+      half = len>>1;
+      step = N/(2*len);                   /* W = W_2len */
+      for (k = 0; k<half; k++) {
+         int t1 = k*step, t2 = 2*t1, t3 = 3*t1;
+         float w1r = c[t1], w1i = -s[t1], w2r = c[t2], w2i = -s[t2];
+         float w3r = c[t3], w3i = -s[t3];
+         for (i = k; i<N; i += 2*len) {
+            int ib = i+half, ic = i+len, id = ic+half;
+            float ar = re[i], ai = im[i];
+            float br = re[ib]*w2r-im[ib]*w2i, bi = re[ib]*w2i+im[ib]*w2r;
+            float cr = re[ic]*w1r-im[ic]*w1i, ci = re[ic]*w1i+im[ic]*w1r;
+            float dr = re[id]*w3r-im[id]*w3i, di = re[id]*w3i+im[id]*w3r;
+            float a1r = ar+br, a1i = ai+bi, b1r = ar-br, b1i = ai-bi;
+            float sr = cr+dr, si = ci+di, dfr = cr-dr, dfi = ci-di;
+            re[i] = a1r+sr; im[i] = a1i+si;
+            re[ic] = a1r-sr; im[ic] = a1i-si;
+            re[ib] = b1r+dfi; im[ib] = b1i-dfr;   /* + (c-d) x (-j) */
+            re[id] = b1r-dfi; im[id] = b1i+dfr;
+         }
+      }
+   }
+   if (len<=N) {                          /* odd stage count: last radix-2 */
       half = len>>1;
       step = N/len;
       for (k = 0; k<half; k++) {
@@ -529,7 +611,7 @@ void bafc_setup(struct bafc_CH *b, const struct bafc_CFG *c)
    while ((float)N<fa/BIN_HZ && N<MAXN) N *= 2;
    if (!b->mem || N!=b->N || m!=b->m || fa!=b->fa || c->iqrate!=b->iqrate
        || c->g!=b->g) {
-      size_t nf = (size_t)N*23;
+      size_t nf = (size_t)N*24;
       float *mem = (float *)calloc(nf*sizeof(float)+(size_t)N, 1);
       if (!mem) return;
       free(b->mem);
@@ -541,6 +623,7 @@ void bafc_setup(struct bafc_CH *b, const struct bafc_CFG *c)
       b->P = mem+13*N; b->Q = mem+14*N; b->Qd = mem+15*N;
       b->Qr = mem+16*N; b->tmp = mem+17*N; b->pend = mem+18*N; /* 3N */
       b->inv = mem+22*N;   /* 1/(N0 Hshape), refreshed with N0 */
+      b->bx = mem+23*N;    /* boxcar-smoothed burst spectrum (evaluate) */
       /* mem+21N: bench shape dump; mem+22N: inv */
       b->mask = (unsigned char *)(mem+nf);
       b->N = N; b->m = m; b->fa = fa;
@@ -575,6 +658,7 @@ void bafc_setup(struct bafc_CH *b, const struct bafc_CFG *c)
       /* spectral state restarts; loop state, lines, blacklist are kept */
       b->fill = 0; b->blk = 0; b->goff = 0; b->adaptn = 0; b->n0 = 0.0f;
       b->seg = SG_OFF; b->oncnt = b->offcnt = b->npend = b->nacc = 0;
+      b->frz = 0; b->rebase = 0; b->blkdead = 0;
    }
    b->iqrate = c->iqrate;
    b->outrate = c->outrate;
@@ -873,12 +957,58 @@ static float cval(const struct bafc_CH *b, int j, float e)
    return b->Qd[j];   /* interpolated already */
 }
 
+/* topographic prominence of the local maximum j of bx: its height above the
+   higher of the two lowest points between it and the nearest higher point on
+   each side (or the band edge) */
+static float prominence(const struct bafc_CH *b, int j)
+{
+   const float *x = b->bx;
+   float h = x[j], ml = h, mr = h;
+   int i;
+   for (i = j-1; i>=b->k0 && x[i]<=h; i--) if (x[i]<ml) ml = x[i];
+   for (i = j+1; i<=b->k1 && x[i]<=h; i++) if (x[i]<mr) mr = x[i];
+   return h-(ml>mr ? ml : mr);
+}
+
+/* walking from the picked hump kpk in direction dir: the end of the
+   estimate's region (see DET_EDGE_HZ): the lowest bin before the next
+   neighbouring hump if the valley is deep, else, if that hump lies beyond
+   the window edge wedge, the last bin before it dominates (at most wedge),
+   or the band edge */
+static int valley(const struct bafc_CH *b, int kpk, int dir, float best, float sgk,
+                int wedge, int *atwedge)
+{
+   const float *x = b->bx;
+   int j, jm = kpk, end = dir<0 ? b->k0 : b->k1, sep, jdom = kpk, dom = 0;
+   float vmin = x[kpk];
+   sep = (int)ceilf(NEIGH_SEP/b->binhz);
+   *atwedge = 0;
+   for (j = kpk+dir; j!=end; j += dir) {
+      if (x[j]<vmin) {
+         vmin = x[j];
+         jm = j;
+      }
+      if (x[j]>DOM_K*best) dom = 1;
+      if (!dom) jdom = j;
+      if (x[j]>=x[j-1] && x[j]>x[j+1] && x[j]>=NEIGH_K*best && abs(j-kpk)>=sep
+          && x[j]>=sgk*b->hsh[j]/b->hsig[j] && prominence(b, j)>=PROM_K*x[j]) {
+         if (vmin<=VAL_K*(x[j]<best ? x[j] : best)) return jm;
+         if ((j-wedge)*dir>0) {
+            *atwedge = 1;
+            if ((jdom-wedge)*dir<0) return jdom;
+            return (wedge-kpk)*dir>0 ? wedge : kpk;
+         }
+      }
+   }
+   return end;
+}
+
 static void evaluate(struct bafc_CH *b, int segm)
 {
    int k0 = b->k0, k1 = b->k1, n = b->nacc, j, i, nb, kpk, it;
-   int c0, c1, w0, w1, jl, jr;
+   int c0, c1, w0, w1, jl, jr, vl, vr, wl, wr, s0, s9;
    float inv, n0 = b->n0, dur, best, lb, e, sh, obw, share3, absf, sum, s1;
-   float win[9], hw, shthr, cum, tot, f10, f90, fc;
+   float win[9], hw, shthr, cum, tot, f10, f90, fc, m5, sgk;
    char rej = 0;
    if (segm) dur = (float)(b->now-b->t_on);
    else dur = (float)(b->t_off-b->t_on);
@@ -913,8 +1043,28 @@ static void evaluate(struct bafc_CH *b, int segm)
       sg = (b->hsh[j]/b->hsig[j]+md)/sqrtf((float)n);
       if (b->tmp[j]>DESPIKE_K*md+3.0f*sg) b->Qd[j] = md;
    }
-   /* candidate band */
+   /* boxcar-smoothed spectrum over the whole analysis band (prefix sums) */
+   nb = (int)lrintf(BOX_HZ/b->binhz);
+   if (nb<1) nb = 1;
+   nb |= 1;
+   sum = 0.0f;
+   for (j = k0; j<=k1; j++) {
+      sum += b->Qd[j];
+      b->tmp[j] = sum;
+   }
+   for (j = k0; j<=k1; j++) {
+      int a0 = j-nb/2, a1 = j+nb/2;
+      if (a0<k0) a0 = k0;
+      if (a1>k1) a1 = k1;
+      b->bx[j] = (b->tmp[a1]-(a0>k0 ? b->tmp[a0-1] : 0.0f))/(float)(a1-a0+1);
+   }
+   /* boxcar noise: per-bin sd (Hshape/Hsignal)/sqrt(n), ~nb/1.5 independent
+      bins (Hann) */
+   sgk = SIG_K/sqrtf((float)n*(nb>1 ? (float)nb/1.5f : 1.0f));
+   /* candidate band: the window (+ the G5 margin) or, locked, the lock band
+      around the NCO; only a prominent local maximum inside it is a hump */
    lb = lockband(b);
+   m5 = (b->state==ST_L || b->state==ST_A) ? lb : G5_ACQ_HZ;
    if (b->state==ST_L) {
       c0 = fbin(b, -(lb+0.5f*b->obwc));
       c1 = fbin(b, lb+0.5f*b->obwc);
@@ -923,31 +1073,29 @@ static void evaluate(struct bafc_CH *b, int segm)
       c0 = fbin(b, -(float)b->W-b->afc);
       c1 = fbin(b, (float)b->W-b->afc);
    }
-   if (c0<k0) c0 = k0;
-   if (c1>k1) c1 = k1;
-   /* hump pick: argmax of the 3 kHz boxcar */
-   nb = (int)lrintf(BOX_HZ/b->binhz);
-   if (nb<1) nb = 1;
-   nb |= 1;
+   j = fbin(b, -(float)b->W-m5-b->afc);
+   if (c0<j) c0 = j;
+   j = fbin(b, (float)b->W+m5-b->afc);
+   if (c1>j) c1 = j;
+   if (c0<k0+1) c0 = k0+1;
+   if (c1>k1-1) c1 = k1-1;
    kpk = -1;
-   best = -1e30f;
+   best = 0.0f;
    for (j = c0; j<=c1; j++) {
-      int a0 = j-nb/2, a1 = j+nb/2;
-      if (a0<k0) a0 = k0;
-      if (a1>k1) a1 = k1;
-      sum = 0.0f;
-      for (i = a0; i<=a1; i++) sum += b->Qd[i];
-      sum /= (float)(a1-a0+1);
-      if (sum>best) {
-         best = sum;
-         kpk = j;
-      }
+      if (!(b->bx[j]>=b->bx[j-1] && b->bx[j]>b->bx[j+1]) || b->bx[j]<=best) continue;
+      if (prominence(b, j)<PROM_K*b->bx[j]) continue;
+      best = b->bx[j];
+      kpk = j;
    }
    if (kpk<0) {
-      ev(b, "eval st=%c cls=%c dur=%.3f n=%d acc=0 rej=G5", stc(b->state), clc(b->cls), dur, n);
+      ev(b, "eval st=%c cls=%c dur=%.3f n=%d acc=0 rej=G5 afc=%+.0f", stc(b->state), clc(b->cls), dur, n, b->afc);
       return;
    }
-   /* centroid over +-OBW_c/2, twice re-centred; Q not clamped */
+   /* valleys toward neighbouring humps: the estimate's region [vl, vr] */
+   vl = valley(b, kpk, -1, best, sgk, fbin(b, -(float)b->W-m5-b->afc), &wl);
+   vr = valley(b, kpk, 1, best, sgk, fbin(b, (float)b->W+m5-b->afc), &wr);
+   /* centroid over +-OBW_c/2 (within the valleys), twice re-centred; Q not
+      clamped */
    e = binf(b, kpk);
    fc = fabsf(e)<=0.5f*b->obwc ? 0.0f : e;
    hw = 0.5f*b->obwc;
@@ -956,8 +1104,8 @@ static void evaluate(struct bafc_CH *b, int segm)
       float sv = 0.0f, sf = 0.0f;
       w0 = fbin(b, e-hw);
       w1 = fbin(b, e+hw);
-      if (w0<k0) w0 = k0;
-      if (w1>k1) w1 = k1;
+      if (w0<vl) w0 = vl;
+      if (w1>vr) w1 = vr;
       for (j = w0; j<=w1; j++) {
          float v = cval(b, j, fc);
          sv += v;
@@ -967,32 +1115,43 @@ static void evaluate(struct bafc_CH *b, int segm)
    }
    w0 = fbin(b, e-hw);
    w1 = fbin(b, e+hw);
-   if (w0<k0) w0 = k0;
-   if (w1>k1) w1 = k1;
+   if (w0<vl) w0 = vl;
+   if (w1>vr) w1 = vr;
+   if (w1<w0) w1 = w0;
    /* metrics: hump SNR, 3-bin share (before despiking, lines masked) */
    sum = 0.0f;
-   s1 = 0.0f;
    share3 = 0.0f;
-   for (j = w0; j<=w1; j++) {
-      sum += cval(b, j, fc);
-      s1 += b->Qr[j]>0.0f ? b->Qr[j] : 0.0f;
-   }
+   for (j = w0; j<=w1; j++) sum += cval(b, j, fc);
    sh = sum/(float)(w1-w0+1);
-   for (j = w0+1; j<w1; j++) {
+   /* 3-bin share: not in the 2 bins next to a window-edge cut (the main lobe
+      of a strong discrete line of the hump beyond it, e.g. a neighbour
+      RS41's tone just outside the window, would look like a CW here) */
+   s0 = w0;
+   s9 = w1;
+   if (wl && w0==vl) s0 = w0+2;
+   if (wr && w1==vr) s9 = w1-2;
+   if (s9-s0<2) {
+      s0 = w0;
+      s9 = w1;
+   }
+   s1 = 0.0f;
+   for (j = s0; j<=s9; j++) s1 += b->Qr[j]>0.0f ? b->Qr[j] : 0.0f;
+   for (j = s0+1; j<s9; j++) {
       float t3 = 0.0f;
       for (i = j-1; i<=j+1; i++) t3 += b->Qr[i]>0.0f ? b->Qr[i] : 0.0f;
       if (t3>share3) share3 = t3;
    }
    share3 = s1>0.0f ? share3/s1 : 1.0f;
-   /* OBW80 (after despiking) in +-max(9 kHz, OBW_c/2+3 kHz) */
+   /* OBW80 (after despiking) in +-max(9 kHz, OBW_c/2+3 kHz), within the
+      valleys */
    {
       float ow = 0.5f*b->obwc+3000.0f;
       int o0, o1;
       if (ow<9000.0f) ow = 9000.0f;
       o0 = fbin(b, e-ow);
       o1 = fbin(b, e+ow);
-      if (o0<k0) o0 = k0;
-      if (o1>k1) o1 = k1;
+      if (o0<vl) o0 = vl;
+      if (o1>vr) o1 = vr;
       tot = 0.0f;
       for (j = o0; j<=o1; j++) tot += cval(b, j, fc);
       obw = 0.0f;
@@ -1029,10 +1188,16 @@ static void evaluate(struct bafc_CH *b, int segm)
    }
    if (bafc_verbose) {
       float shdb = sh>0.0f ? 10.0f*log10f(sh) : -99.0f;
-      if (rej) ev(b, "eval st=%c cls=%c dur=%.3f snr=%.1f obw=%.1fk pk=%.2f e=%+.0f abs=%+.0f acc=0 rej=G%c afc=%+.0f",
-            stc(b->state), clc(b->cls), dur, shdb, obw/1000.0f, share3, e, absf, rej, b->afc);
-      else ev(b, "eval st=%c cls=%c dur=%.3f snr=%.1f obw=%.1fk pk=%.2f e=%+.0f abs=%+.0f acc=1 afc=%+.0f rate=%+.2f",
-            stc(b->state), clc(b->cls), dur, shdb, obw/1000.0f, share3, e, absf, b->afc, b->rate*60.0f/1000.0f);
+      char vs[48];
+      vs[0] = 0;
+      if (vl>k0 || vr<k1) {   /* valley toward a neighbouring hump */
+         snprintf(vs, sizeof(vs), " vl=%+.0f vr=%+.0f", vl>k0 ? b->afc+binf(b, vl) : -99999.0f,
+                  vr<k1 ? b->afc+binf(b, vr) : 99999.0f);
+      }
+      if (rej) ev(b, "eval st=%c cls=%c dur=%.3f snr=%.1f obw=%.1fk pk=%.2f e=%+.0f abs=%+.0f acc=0 rej=G%c afc=%+.0f%s",
+            stc(b->state), clc(b->cls), dur, shdb, obw/1000.0f, share3, e, absf, rej, b->afc, vs);
+      else ev(b, "eval st=%c cls=%c dur=%.3f snr=%.1f obw=%.1fk pk=%.2f e=%+.0f abs=%+.0f acc=1 afc=%+.0f rate=%+.2f%s",
+            stc(b->state), clc(b->cls), dur, shdb, obw/1000.0f, share3, e, absf, b->afc, b->rate*60.0f/1000.0f, vs);
    }
    if (rej) return;
    b->t_eacc = b->now;
@@ -1153,20 +1318,22 @@ static void segment(struct bafc_CH *b, float q, float thon, float thoff)
 
 /* ------------------------------------------------- line map (OFF blocks) */
 
-static void lines_block(struct bafc_CH *b)
+/* called for every 2nd block (CPU): the EMAs run with 2 blocks per update,
+   the line search every 8 updates (16 blocks) as before */
+static void lines_block(struct bafc_CH *b, float persist)
 {
    int j, i, k0 = b->k0, k1 = b->k1, protect;
    float ag, ai, n0 = b->n0, ph = 0.5f*b->obwc;
    b->goff++;
-   ag = b->goff<(long)GEMA ? 1.0f/(float)b->goff : 1.0f/GEMA;
-   ai = b->tblk/LINE_TAU_S;
+   ag = b->goff<(long)(GEMA/2.0f) ? 1.0f/(float)b->goff : 2.0f/GEMA;
+   ai = 2.0f*b->tblk/LINE_TAU_S;
    for (j = k0; j<=k1; j++) {
       int hot;
       b->G[j] += (b->P[j]-b->G[j])*ag;
-      hot = b->G[j]>LINE_K*n0*b->hsh[j];
+      hot = b->G[j]*b->inv[j]>LINE_K;
       b->ind[j] += ((float)hot-b->ind[j])*ai;
    }
-   if (b->goff%16) return;
+   if (b->goff%8) return;
    /* lines still there? forget after 60 s unseen */
    for (i = 0; i<b->nln; i++) {
       int jj = fbin(b, b->ln[i].f-b->afc);
@@ -1183,7 +1350,7 @@ static void lines_block(struct bafc_CH *b)
    for (j = k0+1; j<k1; j++) {
       float pk, thr, d, lg0, lgl, lgr, den, f;
       int a, c, hw;
-      if (b->ind[j]<LINE_PERSIST || b->mask[j]) continue;
+      if (b->ind[j]<persist || b->mask[j]) continue;
       if (!(b->G[j]>=b->G[j-1] && b->G[j]>b->G[j+1])) continue;
       if (protect && fabsf(binf(b, j))<=ph) continue;
       pk = b->G[j];
@@ -1224,16 +1391,17 @@ static void lines_block(struct bafc_CH *b)
 /* ----------------------------------------------- noise-shape adaptation */
 
 /* slow (60 s) per-bin correction of the analytic noise shape from quiet
-   blocks, clamped to +-2 dB (real-world tilt, e.g. sub-band filter ripple) */
+   blocks (every 4th), clamped to +-2 dB (real-world tilt, e.g. sub-band
+   filter ripple) */
 static void adapt_block(struct bafc_CH *b)
 {
    int j, cnt = 0;
-   float a = b->tblk/ADAPT_TAU_S, md;
+   float a = 4.0f*b->tblk/ADAPT_TAU_S, md;
    for (j = b->k0; j<=b->k1; j++) {
       if (b->mask[j]) continue;
       b->radp[j] += (b->P[j]/(b->n0*b->hsh0[j])-b->radp[j])*a;
    }
-   if (++b->adaptn%256) return;
+   if (++b->adaptn%64) return;
    for (j = b->k0; j<=b->k1; j++) if (!b->mask[j]) b->tmp[cnt++] = b->radp[j];
    md = median(b->tmp, cnt);
    if (md<=0.0f) return;
@@ -1297,17 +1465,64 @@ static void shapedump(struct bafc_CH *b)
    }
 }
 
+static void evaluate(struct bafc_CH *b, int segm);
+
+/* dead or collapsed input (see COLL_LVL): nothing is learned, the loop
+   clock stops, a burst cut by the stall is dropped (one that had ended and
+   only waited for MERGE_S is evaluated) */
+static void freeze(struct bafc_CH *b, int dead)
+{
+   if (!b->frz) {
+      if (b->seg==SG_WAIT) evaluate(b, 0);
+      b->frz = 1;
+      b->frzt = 0.0;
+      b->frzcoll = 0.0;
+      b->seg = SG_OFF;
+      b->oncnt = b->offcnt = b->npend = b->nacc = 0;
+      ev(b, "freeze in=%s st=%c afc=%+.0f", dead ? "dead" : "collapsed", stc(b->state), b->afc);
+   }
+   b->tfrz += (double)b->tblk;
+   b->frzt += (double)b->tblk;
+   if (dead) b->frzcoll = 0.0;
+   else {
+      b->frzcoll += (double)b->tblk;
+      if (b->frzcoll>=COLL_MAX_S) {   /* a real level step (gain), not a stall */
+         b->rebase = REBASE_BLK;
+         b->blk = 0;               /* the noise spectrum restarts */
+         b->frz = 0;
+         ev(b, "rebase frozen=%.1fs", b->frzt);
+      }
+   }
+}
+
 static void block(struct bafc_CH *b)
 {
-   int N = b->N, k0 = b->k0, k1 = b->k1, j, M, k, i;
+   int N = b->N, k0 = b->k0, k1 = b->k1, j, M, k, i, dead;
    float a, q, sum, thon, thoff, lo, hi, n0;
    float topv[MAXN/32+2];
-   b->now = (double)b->n/(double)b->outrate;
+   dead = b->blkdead;
+   b->blkdead = 0;
+   b->now = (double)b->n/(double)b->outrate-b->tfrz;
    if (b->maskdirty) rebuild_mask(b);
    fftw(b->xr, b->xi, b->win, b->wr, b->wi, N);
+   sum = 0.0f;   /* mean per-bin power re the noise level (collapse check) */
    for (j = k0; j<=k1; j++) {
       int s = (j+N/2)&(N-1);
       b->P[j] = b->wr[s]*b->wr[s]+b->wi[s]*b->wi[s];
+      sum += b->P[j]*b->inv[j];
+   }
+   if (dead) {
+      freeze(b, 1);
+      return;
+   }
+   if (b->n0>0.0f && b->blk>=WARMBLK && !b->rebase
+       && sum<COLL_LVL*(float)(k1-k0+1)) {
+      freeze(b, 0);
+      if (b->frz) return;
+   }
+   if (b->frz) {
+      b->frz = 0;
+      ev(b, "thaw frozen=%.2fs st=%c afc=%+.0f", b->frzt, stc(b->state), b->afc);
    }
    b->blk++;
    /* noise: EMA spectrum, kappa x 30th percentile of A/H */
@@ -1324,9 +1539,15 @@ static void block(struct bafc_CH *b)
    }
    n0 = b->n0;
    if (shapeblk>0) shapedump(b);
+   if (b->rebase) {   /* relearning the noise level after a level step */
+      if (--b->rebase==0) ev(b, "rebased n0=%.4g", b->n0);
+      housekeeping(b);
+      return;
+   }
    if ((b->blk&255)==0) static_check(b);
    if (b->blk<WARMBLK || n0<=0.0f) return;
-   /* detection band: the window (IDLE/ACQUIRE/HOLD) or the locked hump */
+   /* detection band: the window (IDLE/ACQUIRE/HOLD) or the locked hump,
+      never beyond the own band +-(W + DET_EDGE) */
    if (b->state==ST_L) {
       hi = 0.5f*b->obwc+lockband(b);
       lo = -hi;
@@ -1335,6 +1556,8 @@ static void block(struct bafc_CH *b)
       hi = (float)b->W+0.5f*b->obwc-b->afc;
       lo = -(float)b->W-0.5f*b->obwc-b->afc;
    }
+   if (hi>(float)b->W+DET_EDGE_HZ-b->afc) hi = (float)b->W+DET_EDGE_HZ-b->afc;
+   if (lo<-(float)b->W-DET_EDGE_HZ-b->afc) lo = -(float)b->W-DET_EDGE_HZ-b->afc;
    {
       int d0 = fbin(b, lo), d1 = fbin(b, hi), ntop;
       if (d0<k0) d0 = k0;
@@ -1370,33 +1593,44 @@ static void block(struct bafc_CH *b)
       thoff = q0(M)+OFFK/sqrtf((float)M);
    }
    segment(b, q, thon, thoff);
-   if (b->seg!=SG_OFF && b->now-b->t_on>STUCK_S && b->now-b->t_eacc>STUCK_S) {
-      lines_block(b);                  /* deadlock guard (see STUCK_S) */
+   if (b->seg!=SG_OFF && b->now-b->t_on>STUCK_S && b->now-b->t_eacc>STUCK_S
+       && (b->blk&1)==0) {
+      lines_block(b, LINE_PERSIST_STUCK);   /* deadlock guard (see STUCK_S) */
    }
    if (b->seg==SG_OFF) {
-      lines_block(b);
+      if ((b->blk&1)==0) lines_block(b, LINE_PERSIST);
       if ((b->state==ST_I || b->state==ST_H) && b->now-b->t_burst>ADAPT_QUIET_S
-          && b->blk>(long)AEMA) adapt_block(b);
+          && b->blk>(long)AEMA && (b->blk&3)==0) adapt_block(b);
    }
    housekeeping(b);
 }
 
-void bafc_tapn(struct bafc_CH *b, const float re[], const float im[], int m,
-                uint64_t n)
+void bafc_tapn(struct bafc_CH *b, const float iq[], int cnt, int m, uint64_t n0)
 {
    int i;
-   if (!b || !b->cfgok) return;
+   if (!b || !b->cfgok || m<1) return;
    if (shapeblk<0) {
       const char *e = getenv("BAFC_SHAPE");
       shapeblk = e ? atol(e) : 0;
    }
-   for (i = 0; i<m; i++) {
-      b->xr[b->fill] = re[i];
-      b->xi[b->fill] = im[i];
-      if (++b->fill>=b->N) {
+   if (bafc_deadin) b->blkdead = 1;
+   i = 0;
+   while (i<cnt) {
+      int k, n = b->N-b->fill;
+      float *xr = b->xr+b->fill, *xi = b->xi+b->fill;
+      const float *p = iq+2*i;
+      if (n>cnt-i) n = cnt-i;
+      for (k = 0; k<n; k++) {
+         xr[k] = p[2*k];
+         xi[k] = p[2*k+1];
+      }
+      b->fill += n;
+      i += n;
+      if (b->fill>=b->N) {
          b->fill = 0;
-         b->n = n;
+         b->n = n0+(uint64_t)((i-1)/m);
          block(b);
+         if (bafc_deadin) b->blkdead = 1;
       }
    }
 }

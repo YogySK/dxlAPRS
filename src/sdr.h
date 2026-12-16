@@ -104,14 +104,13 @@ struct sdr_RX {
    float ssbfg;
    float agcspeed;
    sdr_pFIR fir;
-   /* burst AFC / fine NCO (bafc.c). All zero = legacy behaviour (bit-exact) */
-   uint32_t dfc32;  /* 32-bit NCO phase increment, set at every sdr_getsdr() call */
+   /* burst AFC (bafc.c). nco32 = 0: the legacy code path, bit-exact */
+   char nco32;      /* 1: own mixer loops with a 32-bit NCO = nomhz + burst AFC in Hz */
    int32_t nomhz;   /* channel minus tuned centre in exact Hz (used if nco32) */
-   char nco32;      /* 1: NCO = nomhz + burst AFC in Hz, no DDS-grid floor */
-   void * bafc;     /* burst AFC state (struct bafc_CH *), 0 = legacy AFC */
+   uint32_t dfc32;  /* its 32-bit phase increment, set at every sdr_getsdr() call */
+   uint32_t ph32;   /* its 32-bit phase (the legacy DDS index phase is not used) */
+   void * bafc;     /* burst AFC state (struct bafc_CH *), 0 = exact NCO without AFC */
    uint16_t tapm;   /* analysis tap: sub-samples per output sample, 0 = none */
-   char tapflt;     /* the channel's IF IIR keeps its state as float */
-   float tapg;      /* its coefficient g (r2 increment = g*(r3-r2)) */
 };
 
 typedef struct sdr_RX * sdr_pRX;
