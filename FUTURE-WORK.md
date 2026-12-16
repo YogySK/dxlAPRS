@@ -48,6 +48,18 @@ This fork (`YogySK/dxlAPRS`) adds extended JSON output fields for the YogyTracke
 - `medmed` is an exponential moving average of `sqsum` (per-block FM noise variance), α=0.1
 - Enables YogyFeeder to display accurate squelch threshold bar: threshold = `squelchPct × 0.16` (same as sdrtst's `lev = sq*32/200`)
 
+### sdrtst Burst AFC (bafc.c, sdr.c, sdrtest.c) — `-b`
+- New opt-in AFC for FM sondes, designed for ~1 s bursts (RS41) and short bursts (M10/M20) as well as
+  continuous sondes; details, options and output formats in `doc/BURST-AFC.md`
+- `-b 1` all `f` lines (except token `b0`), `-b 2` only lines with token `b1` (pilot); suffix `v` = event lines
+- Without `-b` sdrtst is bit-exact with the previous binary (classic AFC, DDS grid, all outputs)
+- Exact-Hz 32-bit NCO on burst-AFC lines (no DDS-grid floor), AFC column = window ±kHz
+- One frequency estimate per burst from a wide "analysis tap" of the IF filter (acquires anywhere in
+  the window from one burst), NCO moves only between bursts, holds through silence, stationary CW
+  spurs learned and masked, analysis-tap images blacklisted, stationary non-sonde emitters released
+- sdrcfg tokens `b0|b1`, `h<±Hz>` (learned home), `t<L|S|C>` (class hint); old binaries ignore them
+- `-v`: `<rssi>dB:<medmed> <kHz>/<Hz><I|A|L|H>`; watermark `a` in real kHz (sondeudp/sondemod unchanged)
+
 ### YogyFeeder Pipeline (separate repo)
 - `satdb[]` per-satellite signal levels: parsed, forwarded to YogyTracker
 - `xdata[]` raw auxiliary frames: parsed (xdata, xdata1, xdata2), forwarded
@@ -63,3 +75,13 @@ Confirmed not present in the M20 frame structure. Unlike M10 which has satellite
 
 ### MEISEI PTU Enhancement
 The MEISEI/IMS100 decoder may have additional PTU fields that could be extracted. Low priority.
+
+### Burst AFC, later steps (after v1)
+- Decoder confirmation: sondeudp reports the residual offset of every CRC-valid frame (`-X`), sdrtst
+  fences its estimator with it, learns the sonde type for certain and drops non-sonde FSK bursters
+- sondeudp frame-locked DC canceller (independent of the AFC)
+- Station LO learning from RS41 locks and automatic `--ppm` in the bridge; per-channel home learning
+  (`h` token) in YogyFeeder
+- Bounded drift extrapolation during HOLD (only if field data show a benefit)
+- Burst detector as "signal present" status / squelch for parked scanner slots; spectrum export
+- Check the M10/M20 spectrum and deviation on a recording (sets the shape-gate margins)

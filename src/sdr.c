@@ -27,6 +27,9 @@
 #include "aprsstr.h"
 #endif
 #include <unistd.h>
+#ifndef bafc_H_
+#include "bafc.h"
+#endif
 
 
 
@@ -145,6 +148,10 @@ static float iqlevel;
 
 static float varbwk;
 
+static uint32_t ddssh;     /* 32 - log2(DDS table size): 32 bit NCO phase to table index */
+
+static uint64_t outcount;  /* output samples produced (burst AFC stream clock) */
+
 
 static void initdds(uint32_t size)
 {
@@ -163,6 +170,11 @@ static void initdds(uint32_t size)
    } /* end for */
    ddslen = (uint32_t)(size-1UL);
    ddslen4 = size/4UL;
+   ddssh = 32UL;
+   while (size>1UL) {
+      size = size/2UL;
+      --ddssh;
+   }
 } /* end initdds() */
 
 
@@ -214,15 +226,15 @@ static void iir512(sdr_pRX rx, uint32_t a, uint32_t b)
       i3 = anonym0->il;
    }
    ph = rx->phase;
-   dfc = rx->df+(uint32_t)rx->afckhz;
+   dfc = rx->dfc32;
    i = a;
    do {
       x = iqbuf.i32[i];
       ++i;
-      ddsr = (int32_t)DDS[ph]; /* mix osz sin */
-      ddsi = (int32_t)DDS[(uint32_t)((uint32_t)(ph+ddslen4)&ddslen)];
+      ddsr = (int32_t)DDS[ph>>ddssh]; /* mix osz sin */
+      ddsi = (int32_t)DDS[(uint32_t)((uint32_t)((ph>>ddssh)+ddslen4)&ddslen)];
                 /* mix osz cos */
-      ph = (uint32_t)((uint32_t)(ph+dfc)&ddslen); /* drive mix osz */
+      ph = ph+dfc; /* drive mix osz, 32 bit phase wraps */
       r1 += ((x.r*ddsr-x.i*ddsi)-r1)-r3>>9; /* mixer + lowpass i */
       r2 += r3-r2>>9;
       r3 += r1-r2>>8;
@@ -281,15 +293,15 @@ static void iir256(sdr_pRX rx, uint32_t a, uint32_t b)
       i3 = anonym0->il;
    }
    ph = rx->phase;
-   dfc = rx->df+(uint32_t)rx->afckhz;
+   dfc = rx->dfc32;
    i = a;
    do {
       x = iqbuf.i32[i];
       ++i;
-      ddsr = (int32_t)DDS[ph]; /* mix osz sin */
-      ddsi = (int32_t)DDS[(uint32_t)((uint32_t)(ph+ddslen4)&ddslen)];
+      ddsr = (int32_t)DDS[ph>>ddssh]; /* mix osz sin */
+      ddsi = (int32_t)DDS[(uint32_t)((uint32_t)((ph>>ddssh)+ddslen4)&ddslen)];
                 /* mix osz cos */
-      ph = (uint32_t)((uint32_t)(ph+dfc)&ddslen); /* drive mix osz */
+      ph = ph+dfc; /* drive mix osz, 32 bit phase wraps */
       r1 += ((x.r*ddsr-x.i*ddsi)-r1)-r3>>8; /* mixer + lowpass i */
       r2 += r3-r2>>8;
       r3 += r1-r2>>7;
@@ -348,15 +360,15 @@ static void iir128(sdr_pRX rx, uint32_t a, uint32_t b)
       i3 = anonym0->il;
    }
    ph = rx->phase;
-   dfc = rx->df+(uint32_t)rx->afckhz;
+   dfc = rx->dfc32;
    i = a;
    do {
       x = iqbuf.i32[i];
       ++i;
-      ddsr = (int32_t)DDS[ph]; /* mix osz sin */
-      ddsi = (int32_t)DDS[(uint32_t)((uint32_t)(ph+ddslen4)&ddslen)];
+      ddsr = (int32_t)DDS[ph>>ddssh]; /* mix osz sin */
+      ddsi = (int32_t)DDS[(uint32_t)((uint32_t)((ph>>ddssh)+ddslen4)&ddslen)];
                 /* mix osz cos */
-      ph = (uint32_t)((uint32_t)(ph+dfc)&ddslen); /* drive mix osz */
+      ph = ph+dfc; /* drive mix osz, 32 bit phase wraps */
       r1 += ((x.r*ddsr-x.i*ddsi)-r1)-r3>>7; /* mixer + lowpass i */
       r2 += r3-r2>>7;
       r3 += r1-r2>>6;
@@ -415,15 +427,15 @@ static void iir64(sdr_pRX rx, uint32_t a, uint32_t b)
       i3 = anonym0->il;
    }
    ph = rx->phase;
-   dfc = rx->df+(uint32_t)rx->afckhz;
+   dfc = rx->dfc32;
    i = a;
    do {
       x = iqbuf.i32[i];
       ++i;
-      ddsr = (int32_t)DDS[ph]; /* mix osz sin */
-      ddsi = (int32_t)DDS[(uint32_t)((uint32_t)(ph+ddslen4)&ddslen)];
+      ddsr = (int32_t)DDS[ph>>ddssh]; /* mix osz sin */
+      ddsi = (int32_t)DDS[(uint32_t)((uint32_t)((ph>>ddssh)+ddslen4)&ddslen)];
                 /* mix osz cos */
-      ph = (uint32_t)((uint32_t)(ph+dfc)&ddslen); /* drive mix osz */
+      ph = ph+dfc; /* drive mix osz, 32 bit phase wraps */
       r1 += ((x.r*ddsr-x.i*ddsi)-r1)-r3>>6; /* mixer + lowpass i */
       r2 += r3-r2>>6;
       r3 += r1-r2>>5;
@@ -482,15 +494,15 @@ static void iir32(sdr_pRX rx, uint32_t a, uint32_t b)
       i3 = anonym0->il;
    }
    ph = rx->phase;
-   dfc = rx->df+(uint32_t)rx->afckhz;
+   dfc = rx->dfc32;
    i = a;
    do {
       x = iqbuf.i32[i];
       ++i;
-      ddsr = (int32_t)DDS[ph]; /* mix osz sin */
-      ddsi = (int32_t)DDS[(uint32_t)((uint32_t)(ph+ddslen4)&ddslen)];
+      ddsr = (int32_t)DDS[ph>>ddssh]; /* mix osz sin */
+      ddsi = (int32_t)DDS[(uint32_t)((uint32_t)((ph>>ddssh)+ddslen4)&ddslen)];
                 /* mix osz cos */
-      ph = (uint32_t)((uint32_t)(ph+dfc)&ddslen); /* drive mix osz */
+      ph = ph+dfc; /* drive mix osz, 32 bit phase wraps */
       r1 += ((x.r*ddsr-x.i*ddsi)-r1)-r3>>5; /* mixer + lowpass i */
       r2 += r3-r2>>5;
       r3 += r1-r2>>4;
@@ -549,15 +561,15 @@ static void iir16(sdr_pRX rx, uint32_t a, uint32_t b)
       i3 = anonym0->il;
    }
    ph = rx->phase;
-   dfc = rx->df+(uint32_t)rx->afckhz;
+   dfc = rx->dfc32;
    i = a;
    do {
       x = iqbuf.i32[i];
       ++i;
-      ddsr = (int32_t)DDS[ph]; /* mix osz sin */
-      ddsi = (int32_t)DDS[(uint32_t)((uint32_t)(ph+ddslen4)&ddslen)];
+      ddsr = (int32_t)DDS[ph>>ddssh]; /* mix osz sin */
+      ddsi = (int32_t)DDS[(uint32_t)((uint32_t)((ph>>ddssh)+ddslen4)&ddslen)];
                 /* mix osz cos */
-      ph = (uint32_t)((uint32_t)(ph+dfc)&ddslen); /* drive mix osz */
+      ph = ph+dfc; /* drive mix osz, 32 bit phase wraps */
       r1 += ((x.r*ddsr-x.i*ddsi)-r1)-r3>>4; /* mixer + lowpass i */
       r2 += r3-r2>>4;
       r3 += r1-r2>>3;
@@ -616,15 +628,15 @@ static void iir8(sdr_pRX rx, uint32_t a, uint32_t b)
       i3 = anonym0->il;
    }
    ph = rx->phase;
-   dfc = (uint32_t)((uint32_t)(rx->df+(uint32_t)rx->afckhz)&ddslen);
+   dfc = rx->dfc32;
    i = a;
    do {
       x = iqbuf.i32[i];
       ++i;
-      ddsr = (int32_t)DDS[ph]; /* mix osz sin */
-      ddsi = (int32_t)DDS[(uint32_t)((uint32_t)(ph+ddslen4)&ddslen)];
+      ddsr = (int32_t)DDS[ph>>ddssh]; /* mix osz sin */
+      ddsi = (int32_t)DDS[(uint32_t)((uint32_t)((ph>>ddssh)+ddslen4)&ddslen)];
                 /* mix osz cos */
-      ph = (uint32_t)((uint32_t)(ph+dfc)&ddslen); /* drive mix osz */
+      ph = ph+dfc; /* drive mix osz, 32 bit phase wraps */
       r1 += ((x.r*ddsr-x.i*ddsi)-r1)-r3>>3; /* mixer + lowpass i */
       r2 += r3-r2>>3;
       r3 += r1-r2>>2;
@@ -686,17 +698,17 @@ static void iirvar(sdr_pRX rx, uint32_t a, uint32_t b, float bw)
       i3 = anonym0->ilr;
    }
    ph = rx->phase;
-   dfc = rx->df+(uint32_t)rx->afckhz;
+   dfc = rx->dfc32;
    i = a;
    bw2 = bw*2.0f;
    do {
       xr = (float)iqbuf.i32[i].r;
       xi = (float)iqbuf.i32[i].i;
       ++i;
-      ddsr = DDSR[ph]; /* mix osz sin */
-      ddsi = DDSR[(uint32_t)((uint32_t)(ph+ddslen4)&ddslen)];
+      ddsr = DDSR[ph>>ddssh]; /* mix osz sin */
+      ddsi = DDSR[(uint32_t)((uint32_t)((ph>>ddssh)+ddslen4)&ddslen)];
                 /* mix osz cos */
-      ph = (uint32_t)((uint32_t)(ph+dfc)&ddslen); /* drive mix osz */
+      ph = ph+dfc; /* drive mix osz, 32 bit phase wraps */
       r1 = r1+(((xr*ddsr-xi*ddsi)-r1)-r3)*bw; /* mixer + lowpass i */
       r2 = r2+(r3-r2)*bw;
       r3 = r3+(r1-r2)*bw2;
@@ -757,16 +769,16 @@ static void iirvarf4(sdr_pRX rx, uint32_t a, uint32_t b, float bw)
       i3 = anonym0->ilr;
    }
    ph = rx->phase;
-   dfc = rx->df+(uint32_t)rx->afckhz;
+   dfc = rx->dfc32;
    i = a;
    bw2 = bw*2.0f;
    do {
       x = iqbuf.f32[i];
       ++i;
-      ddsr = DDSR[ph]; /* mix osz sin */
-      ddsi = DDSR[(uint32_t)((uint32_t)(ph+ddslen4)&ddslen)];
+      ddsr = DDSR[ph>>ddssh]; /* mix osz sin */
+      ddsi = DDSR[(uint32_t)((uint32_t)((ph>>ddssh)+ddslen4)&ddslen)];
                 /* mix osz cos */
-      ph = (uint32_t)((uint32_t)(ph+dfc)&ddslen); /* drive mix osz */
+      ph = ph+dfc; /* drive mix osz, 32 bit phase wraps */
       r1 = r1+(((x.Re*ddsr-x.Im*ddsi)-r1)-r3)*bw; /* mixer + lowpass i */
       r2 = r2+(r3-r2)*bw;
       r3 = r3+(r1-r2)*bw2;
@@ -1102,9 +1114,110 @@ static void getiq(sdr_pRX rx, short * i, short * q,
 #define sdr_FINESTEP 1024
 
 
+static void runiir(sdr_pRX rx, uint32_t a, uint32_t b, uint32_t ws)
+/* the IF mixer + IIR of one channel over input samples [a,b) */
+{
+   if (bytespersamp==8UL) {
+      iirvarf4(rx, a, b, (float)rx->width*varbwk);
+   }
+   else {
+      if (rtlhz<2048000UL) {
+         ws = ws*2UL;
+      }
+      if (ws==3000UL) iir512(rx, a, b);
+      else if (ws==6000UL) iir256(rx, a, b);
+      else if (ws==12000UL) iir128(rx, a, b);
+      else if (ws==24000UL) iir64(rx, a, b);
+      else if (ws==48000UL) iir32(rx, a, b);
+      else if (ws==96000UL) iir16(rx, a, b);
+      else if (ws==192000UL) iir8(rx, a, b);
+      else iirvar(rx, a, b, (float)ws*6.7934782608696E-7f);
+   }
+} /* end runiir() */
+
+
+extern float sdr_iirgain(uint32_t width)
+/* coefficient g of the IIR runiir() selects for an FM channel of this width */
+{
+   uint32_t ws;
+   if (bytespersamp==8UL) return (float)width*varbwk;
+   ws = width;
+   if (rtlhz<2048000UL) ws = ws*2UL;
+   if (ws==3000UL) return 1.0f/512.0f;
+   if (ws==6000UL) return 1.0f/256.0f;
+   if (ws==12000UL) return 1.0f/128.0f;
+   if (ws==24000UL) return 1.0f/64.0f;
+   if (ws==48000UL) return 1.0f/32.0f;
+   if (ws==96000UL) return 1.0f/16.0f;
+   if (ws==192000UL) return 1.0f/8.0f;
+   return (float)ws*6.7934782608696E-7f;
+} /* end sdr_iirgain() */
+
+
+static char iirfloat(uint32_t width)
+/* runiir() uses a float IIR (state in ucr2/ilr) for this FM width */
+{
+   uint32_t ws;
+   if (bytespersamp==8UL) return 1;
+   ws = width;
+   if (rtlhz<2048000UL) ws = ws*2UL;
+   return !(ws==3000UL || ws==6000UL || ws==12000UL || ws==24000UL
+                || ws==48000UL || ws==96000UL || ws==192000UL);
+} /* end iirfloat() */
+
+
+extern uint64_t sdr_outcount(void)
+{
+   return outcount;
+} /* end sdr_outcount() */
+
+
+static void setnco(sdr_pRX rx)
+/* 32 bit NCO increment of one channel. Legacy: the 11 (10) bit DDS step
+   df+afckhz shifted to the top bits, so the table index sequence is the
+   same as before. Fine NCO: exact Hz plus the burst AFC correction. */
+{
+   uint32_t old;
+   double f;
+   int m;
+   old = rx->dfc32;
+   if (rx->nco32) {
+      f = (double)rx->nomhz;
+      if (rx->bafc) f += (double)bafc_afchz((struct bafc_CH *)rx->bafc);
+      rx->dfc32 = (uint32_t)(int64_t)llround(f*4294967296.0/(double)rtlhz);
+   }
+   else rx->dfc32 = (rx->df+(uint32_t)rx->afckhz)<<ddssh;
+   if (rx->bafc && rx->dfc32!=old) {
+      bafc_ncomoved((struct bafc_CH *)rx->bafc);
+   }
+   rx->tapm = 0U;
+   if (rx->bafc) {
+      m = bafc_m((struct bafc_CH *)rx->bafc);
+      if (m>16) m = 16;
+      if (m>0) {
+         rx->tapm = (uint16_t)m;
+         rx->tapg = sdr_iirgain(rx->width);
+         rx->tapflt = iirfloat(rx->width);
+      }
+   }
+} /* end setnco() */
+
+
 extern int32_t sdr_getsdr(uint32_t samps, sdr_pRX rx[],
                 uint32_t rx_len)
 {
+   uint32_t m;
+   uint32_t j;
+   uint32_t c0;
+   uint32_t c1;
+   float tf;
+   float tf0;
+   float tstep;
+   float d;
+   float gtap;
+   char tapflt;
+   float tre[16];
+   float tim[16];
    uint32_t inbytes;
    uint32_t insamps;
    uint32_t inwords;
@@ -1169,6 +1282,11 @@ extern int32_t sdr_getsdr(uint32_t samps, sdr_pRX rx[],
             if (a==0UL) break;
          } /* end for */
       }
+      r = 0UL;
+      while (rx[r]) {
+         setnco(rx[r]);
+         ++r;
+      }
       a = 0UL;
       tmp = samps-1UL;
       s = 0UL;
@@ -1202,21 +1320,53 @@ extern int32_t sdr_getsdr(uint32_t samps, sdr_pRX rx[],
                   anonym->fine = 0UL;
                   anonym->agcspeed = 0.001f;
                }
-               if (bytespersamp==8UL) {
-                  iirvarf4(rx[r], a, b, (float)anonym->width*varbwk);
-               }
+               m = (uint32_t)anonym->tapm;
+               if (m==0UL) runiir(rx[r], a, b, ws);
                else {
-                  if (rtlhz<2048000UL) {
-                     ws = ws*2UL;
-                  }
-                  if (ws==3000UL) iir512(rx[r], a, b);
-                  else if (ws==6000UL) iir256(rx[r], a, b);
-                  else if (ws==12000UL) iir128(rx[r], a, b);
-                  else if (ws==24000UL) iir64(rx[r], a, b);
-                  else if (ws==48000UL) iir32(rx[r], a, b);
-                  else if (ws==96000UL) iir16(rx[r], a, b);
-                  else if (ws==192000UL) iir8(rx[r], a, b);
-                  else iirvar(rx[r], a, b, (float)ws*6.7934782608696E-7f);
+                  /* burst AFC analysis tap: the same IIR run split into m
+                     sub-intervals (state sequence unchanged), its output
+                     sampled after each one at m times the output rate.
+                     The last sub-interval ends at b, the decoder sample.
+                     The split points are whole input samples; their
+                     fraction d (up to 1 input sample of timing jitter when
+                     iqrate/(m*r) is not an integer, which raised the noise
+                     floor near the tap band edge by up to 8 dB) is removed
+                     by linear interpolation toward the next output: r2
+                     does not depend on the current input, so its next
+                     increment g*(r3-r2) is known from the state */
+                  gtap = anonym->tapg;
+                  tapflt = anonym->tapflt;
+                  tf0 = sampfrac+onesamp*(float)s;
+                  tstep = onesamp/(float)m;
+                  c0 = a;
+                  for (j = 1UL; j<=m; j++) {
+                     if (j==m) {
+                        tf = sampfrac+onesamp*(float)(s+1UL);
+                        c1 = b;
+                     }
+                     else {
+                        tf = tf0+tstep*(float)j;
+                        c1 = (uint32_t)tf;
+                        if (c1<c0) c1 = c0;
+                        if (c1>b) c1 = b;
+                     }
+                     d = tf-(float)c1;
+                     if (d<0.0f || d>1.0f) d = 0.0f;
+                     if (c1>c0) runiir(rx[r], c0, c1, ws);
+                /* the IIR loops are do-while: never call with c0=c1 */
+                     d = d*gtap;
+                     if (tapflt) {
+                        tre[j-1UL] = anonym->tapre.ucr2+d*(anonym->tapre.ilr-anonym->tapre.ucr2);
+                        tim[j-1UL] = anonym->tapim.ucr2+d*(anonym->tapim.ilr-anonym->tapim.ucr2);
+                     }
+                     else {
+                        tre[j-1UL] = anonym->tapre.ucr2+d*(float)(anonym->tapre.il-anonym->tapre.uc2);
+                        tim[j-1UL] = anonym->tapim.ucr2+d*(float)(anonym->tapim.il-anonym->tapim.uc2);
+                     }
+                     c0 = c1;
+                  } /* end for */
+                  bafc_tapn((struct bafc_CH *)anonym->bafc, tre, tim, (int)m,
+                outcount+(uint64_t)s);
                }
                if (anonym->modulation=='i') {
                   if (anonym->qsamples) {
@@ -1240,13 +1390,16 @@ extern int32_t sdr_getsdr(uint32_t samps, sdr_pRX rx[],
          if (s==tmp) break;
       } /* end for */
       sampfrac = allsamp-(float)insamps;
+      outcount += (uint64_t)samps;
       /*AFC */
       r = 0UL;
       while (rx[r]) {
          { /* with */
             struct sdr_RX * anonym0 = rx[r];
             anonym0->afcrun = 0;
-            if (anonym0->modulation=='f' && anonym0->maxafc>0L) {
+            if ((anonym0->modulation=='f' && anonym0->maxafc>0L)
+                && !anonym0->nco32) {
+               /* legacy AFC; burst AFC channels (nco32) are steered by bafc.c */
                if (anonym0->afcrssi<anonym0->rssi) {
                   anonym0->afcrssi = anonym0->rssi; /* peak level rssi */
                }

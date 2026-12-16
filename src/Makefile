@@ -230,11 +230,13 @@ OBJ_APRSMAP	= \
 OBJ_SDRTST	= \
 	$(OUT)tcpb.o \
 	$(OUT)sdr.o \
+	$(OUT)bafc.o \
 	$(OUT)sdrtest.o
 
 OBJ_SDRRADIO	= \
 	$(OUT)tcpb.o \
 	$(OUT)sdr.o \
+	$(OUT)bafc.o \
 	$(OUT)radio.o
 
 OBJ_L2CAT	= \
