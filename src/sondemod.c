@@ -251,6 +251,7 @@ struct CONTEXTR4 {
    char bk;
    char posok;
    char framesent;
+   char utcref; /* gpssecond is UTC from block 0x82, not GPS time from 0x7C */
    float mhz0;
    uint32_t encrcnt;
    uint32_t gpssecond;
@@ -3385,7 +3386,10 @@ static uint32_t gethex(const char frame[], uint32_t frame_len,
 static void posrs41(const char b[], uint32_t b_len, uint32_t p,
                 double * lat, double * long0,
                 double * heig, double * speed,
-                double * dir, double * clmb, uint32_t * sats)
+                double * dir, double * clmb)
+/* ECEF position (cm) + velocity (cm/s) at b[p..p+17]: shared by block
+   0x7B (classic) and 0x82 (multi-GNSS). The satellite count is NOT read
+   here: in 0x82 the byte at p+18 is the low byte of the year. */
 {
    double vu;
    double ve;
@@ -3425,7 +3429,6 @@ static void posrs41(const char b[], uint32_t b_len, uint32_t p,
    if (*dir<0.0) *dir = 360.0+*dir;
    *speed = sqrt(vn*vn+ve*ve);
    *clmb = vu;
-   *sats = (uint32_t)(uint8_t)b[p+18UL];
    /*  hdop:=ORD(b[p+20]); */
    if (sondeaprs_verb) {
       osi_WrStr(" ", 2ul);
@@ -3434,8 +3437,7 @@ static void posrs41(const char b[], uint32_t b_len, uint32_t p,
       osic_WrFixed((float)*dir, 1L, 1UL);
       osi_WrStr("deg ", 5ul);
       osic_WrFixed((float)vu, 1L, 1UL);
-      osi_WrStr("m/s Sats:", 10ul);
-      osic_WrINT32(*sats, 1UL);
+      osi_WrStr("m/s", 4ul);
    }
 } /* end posrs41() */
 
@@ -3449,6 +3451,36 @@ static double altToPres(double a)
    else return 1010.0*exp(log((293.0-0.0065*a)*3.4129692832765E-3)*5.26);
    return 0;
 } /* end altToPres() */
+
+
+static uint32_t rs41date(const char f[], uint32_t f_len,
+                uint32_t p)
+/* RS41 block 0x82 UTC date/time at f[p..p+6]: year (LE16), month, day,
+   hour, min, sec -> s since 1970, 0 if the date is invalid.
+   Ported from OE5DXL sondemod 1.37m. */
+{
+   char s[21];
+   uint32_t n;
+   strncpy(s,"....-..-.. 00:00:00",21u);
+   n = (uint32_t)(uint8_t)f[p]+256UL*(uint32_t)(uint8_t)f[p+1UL];
+   s[0U] = (char)(n/1000UL+48UL);
+   s[1U] = (char)((n/100UL)%10UL+48UL);
+   s[2U] = (char)((n/10UL)%10UL+48UL);
+   s[3U] = (char)(n%10UL+48UL);
+   n = (uint32_t)(uint8_t)f[p+2UL];
+   s[5U] = (char)(n/10UL+48UL);
+   s[6U] = (char)(n%10UL+48UL);
+   n = (uint32_t)(uint8_t)f[p+3UL];
+   s[8U] = (char)(n/10UL+48UL);
+   s[9U] = (char)(n%10UL+48UL);
+   if (aprsstr_StrToTime(s, 21ul, &n)) {
+      n += (uint32_t)(uint8_t)f[p+4UL]*3600UL;
+      n += (uint32_t)(uint8_t)f[p+5UL]*60UL;
+      n += (uint32_t)(uint8_t)f[p+6UL];
+   }
+   else n = 0UL;
+   return n;
+} /* end rs41date() */
 
 
 static uint32_t calperc41(SET51 cs)
@@ -3964,6 +3996,7 @@ static void decoders41(const char rxb[], uint32_t rxb_len,
                 p+2UL)/1000L)+(uint32_t)(86400L-leapseconds)
                 %86400UL+getcard16(rxb, rxb_len, p)*604800UL+315878400UL;
             /* gps TOW */
+            pc->utcref = 0;
             for (i = 0UL; i<=11UL; i++) {
                satsigs[i].num = (uint32_t)(uint8_t)rxb[p+6UL+i*2UL];
                satsigs[i].level = (uint32_t)(uint8_t)rxb[p+7UL+i*2UL];
@@ -3977,8 +4010,50 @@ static void decoders41(const char rxb[], uint32_t rxb_len,
          /*             WrStrLn("7D frame"); */
          if (pc && p<(rxb_len-1)-18UL) {
             posrs41(rxb, rxb_len, p, &lat, &long0, &heig, &speed, &dir,
-                &climb, &sats);
+                &climb);
+            sats = (uint32_t)(uint8_t)rxb[p+18UL];
+            if (sondeaprs_verb) {
+               osi_WrStr(" Sats:", 7ul);
+               osic_WrINT32(sats, 1UL);
+            }
             pc->hp = altToPres(heig); /* make hPa out of gps alt for ozone */
+         }
+      }
+      else if (typ=='\202') {
+         /* multi-GNSS RS41 (fw 0x50DD, MW51): replaces 0x7B and 0x7C.
+            ECEF pos/vel at +0 like 0x7B, UTC date/time at +18..+24.
+            Only the exact length 0x26 is accepted. */
+         if (pc && len==40UL) {
+            posrs41(rxb, rxb_len, p, &lat, &long0, &heig, &speed, &dir,
+                &climb);
+            pc->hp = altToPres(heig); /* make hPa out of gps alt for ozone */
+            pc->gpssecond = rs41date(rxb, rxb_len, p+18UL);
+            /* already UTC: no leap seconds added, JSON "leaps":0 */
+            pc->utcref = 1;
+            if (sondeaprs_verb) {
+               osi_WrStr(" UTC:", 6ul);
+               aprsstr_DateToStr(pc->gpssecond, s, 1001ul);
+               osi_WrStr(s, 1001ul);
+            }
+         }
+      }
+      else if (typ=='\203') {
+         /* multi-GNSS RS41 satellite block, layout as in rs1729 rs41mod:
+            +4..+24 168-bit SV mask, +25..+40 one 4-bit status per SV
+            (low nibble first). sats = number of non-zero status nibbles
+            (at most 32). It carries no signal levels, so satdb stays
+            unset (psatsigs NULL). Only the exact length 0x29 is used. */
+         if (len==43UL) {
+            sats = 0UL;
+            for (i = 25UL; i<=40UL; i++) {
+               j = (uint32_t)(uint8_t)rxb[p+i];
+               if ((j&15UL)!=0UL) ++sats;
+               if ((j/16UL)!=0UL) ++sats;
+            } /* end for */
+            if (sondeaprs_verb) {
+               osi_WrStr(" Sats:", 7ul);
+               osic_WrINT32(sats, 1UL);
+            }
          }
       }
       else if (typ=='~') {
@@ -4082,7 +4157,8 @@ static void decoders41(const char rxb[], uint32_t rxb_len,
                 pc->gpssecond, frameno, pc->name, 9ul, 0UL, sats, txpower,
                 vBatt, usercall, 11ul, calperc41(pc->calibok), pressure,
                 sondeaprs_nofilter, 0, res, "RS41", 5ul, fullid, 12ul,
-                psatsigs, sdrblock, leapseconds, xdatablock);
+                psatsigs, sdrblock, pc->utcref ? 0L : leapseconds,
+                xdatablock);
       pc->framesent = 1;
    }
 /*  IF verb THEN WrStrLn("") END;   */
