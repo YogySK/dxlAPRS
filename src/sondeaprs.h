@@ -34,7 +34,8 @@ struct sondeaprs_EXTDATA;
 
 
 struct sondeaprs_EXTDATA {
-   int32_t fstate;    /* -1=unknown, 0=ground, 1=flight, 2=descent */
+   int32_t fstate;    /* -1=unknown; RS41: raw low byte of the 0x79 status
+                         flags (bit0 flight, bit1 descent: 1 ascent, 3 descent) */
    int32_t bk;        /* burst-kill armed: 0 or 1 */
    double tmphum;     /* humidity sensor temperature (X2C_max_real if N/A) */
    double ozonExtV;   /* ozone external voltage (0 if N/A) */
@@ -46,6 +47,29 @@ struct sondeaprs_EXTDATA {
    double imetTu;     /* iMET: unknown temp (X2C_max_real if N/A) */
    double dewp;       /* C34: dew point (X2C_max_real if N/A) */
 };
+
+/* Multi-GNSS RS41 (fw 0x50DD) raw block contents for the JSON "gnss" object
+   and the "auth"/"gnssmode" keys. Only decoders41() sets sondeaprs_pgnssx,
+   and only for the senddata() call of a frame that carried a CRC-good 0x82
+   or 0x83 block; it is NULL otherwise, so no other output changes. */
+struct sondeaprs_GNSSX {
+   char has82;          /* 0x82 (exact length 0x26) seen in this frame */
+   char has83;          /* 0x83 (exact length 0x29) seen in this frame */
+   char auth;           /* CRC-good 0x96 (authentication tag) in this frame */
+   char hasmode;        /* calibration subframe 0x31 known: mode valid */
+   uint16_t vdop;       /* 0x82 +26 u16 LE, x0.01 */
+   uint16_t hdop;       /* 0x82 +28 u16 LE, x0.01 */
+   uint16_t tdop;       /* 0x82 +30 u16 LE, x0.01 */
+   uint8_t q32;         /* 0x82 +32 raw (accuracy-like, meaning unknown) */
+   uint8_t q33;         /* 0x82 +33 raw (NOT confirmed as speed accuracy) */
+   uint8_t mux[3];      /* 0x82 +35..+37 raw multiplexed slot */
+   uint8_t cno[4];      /* 0x83 +0..+3 per system GPS,GAL,GLO,BDS; 0xFF=off */
+   uint8_t mask[21];    /* 0x83 +4..+24 used-SV bits, flat index 1..168 */
+   uint8_t nib[16];     /* 0x83 +25..+40 4-bit value per used SV, low first */
+   uint8_t mode[2];     /* calibration 0x318/0x319 (07 01 = multi-GNSS) */
+};
+
+extern struct sondeaprs_GNSSX * sondeaprs_pgnssx;
 
 extern struct sondeaprs_EXTDATA sondeaprs_extdata;
 

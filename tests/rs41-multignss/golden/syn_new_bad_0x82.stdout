@@ -1,0 +1,6 @@
+UDP:127.0.0.1:PORT
+R41  is new 
+Cal:[---------------------------------------------+-----] Y9000203 3003 ----  crc err 
+--- no EGM96 data - only raw Sonde Altitudes
+-100000.00m egm96 correction? check file WW15MGH.DAC
+no tx without <mycall>

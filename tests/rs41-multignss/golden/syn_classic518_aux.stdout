@@ -1,0 +1,6 @@
+UDP:127.0.0.1:PORT
+R41  is new 
+Cal:[----------------------------+----------------------] X9100006 4006 48.15000 17.11000 11000.0m  29.02km/h 330.2deg 5.2m/s Sats:9 OZON:(27.48oC 0.4660uA 1.724mPa 14.0BatV 100mA 0.0ExtV)
+--- no EGM96 data - only raw Sonde Altitudes
+-111000.00m egm96 correction? check file WW15MGH.DAC
+no tx without <mycall>

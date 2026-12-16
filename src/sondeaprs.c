@@ -30,6 +30,8 @@
 #include "aprspos.h"
 #endif
 #include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
 
 
 
@@ -65,6 +67,8 @@ float sondeaprs_myalt;
 
 
 struct sondeaprs_EXTDATA sondeaprs_extdata = {-1L, 0L, 0.0, 0.0, -1L, -1L, -1L, 0.0, 0.0, 0.0, 0.0};
+
+struct sondeaprs_GNSSX * sondeaprs_pgnssx = 0;
 
 struct sondeaprs__D2 sondeaprs_beacontimes[20];
 
@@ -221,6 +225,116 @@ extern int32_t sondeaprs_GetIp(char h[], uint32_t h_len,
    X2C_PFREE(h);
    return sondeaprs_GetIp_ret;
 } /* end GetIp() */
+
+
+static void gxadd(char h[], uint32_t h_len, uint32_t * n,
+                const char * fmt, ...)
+/* append printf-formatted text to h at *n; never writes past h_len-1 */
+{
+   va_list ap;
+   int r;
+   if (*n+1UL>=h_len) return;
+   va_start(ap, fmt);
+   r = vsnprintf(h+*n, (size_t)(h_len-*n), fmt, ap);
+   va_end(ap);
+   if (r>0) {
+      *n += (uint32_t)r;
+      if (*n>h_len-1UL) *n = h_len-1UL;
+   }
+} /* end gxadd() */
+
+
+static void wrgnssx(char s[], uint32_t s_len,
+                const struct sondeaprs_GNSSX * g, uint32_t goodsats)
+/* multi-GNSS RS41 (fw 0x50DD): append
+   ,"gnss":{...}[,"auth":1][,"gnssmode":"0701"] to the JSON line.
+   - vdop/hdop/tdop: 0x82 +26/+28/+30 u16 x0.01, printed exactly
+   - q32, q33, mux: 0x82 +32, +33, +35..+37 raw (meanings not confirmed;
+     q33 is not labelled speed accuracy)
+   - n: used SVs per system from the 0x83 mask, Vaisala split: flat index
+     1-32 GPS, 33-72 Galileo, 73-104 GLONASS (never seen), 105-168 BeiDou
+   - cno: 0x83 +0..+3 per system, 0xFF (system off) omitted
+   - sv: used SVs in flat-index order, e.g. G05:7,E03:5,C45:7, each with
+     the raw 4-bit value of its slot (slot i = i-th set mask bit, low
+     nibble first; SVs past the 32nd slot have no value). Not a dB value.
+   - popc: total used-SV count, only when it differs from "sat" */
+{
+   static const char sysch[4] = {'G','E','R','C'};
+   static const char * const sysname[4] = {"gps","gal","glo","bds"};
+   static const uint32_t sysbase[4] = {0UL,32UL,72UL,104UL};
+   char h[2048];
+   uint32_t n;
+   uint32_t cnt[4];
+   uint32_t popc;
+   uint32_t slot;
+   uint32_t idx;
+   uint32_t sy;
+   uint32_t i;
+   char first;
+   if (!g->has82 && !g->has83) return;
+   n = 0UL;
+   h[0] = 0;
+   gxadd(h, sizeof(h), &n, ",\"gnss\":{");
+   if (g->has82) {
+      gxadd(h, sizeof(h), &n,
+                "\"vdop\":%u.%02u,\"hdop\":%u.%02u,\"tdop\":%u.%02u",
+                (unsigned)(g->vdop/100U), (unsigned)(g->vdop%100U),
+                (unsigned)(g->hdop/100U), (unsigned)(g->hdop%100U),
+                (unsigned)(g->tdop/100U), (unsigned)(g->tdop%100U));
+      gxadd(h, sizeof(h), &n, ",\"q32\":%u,\"q33\":%u,\"mux\":\"%02x%02x%02x\"",
+                (unsigned)g->q32, (unsigned)g->q33, (unsigned)g->mux[0],
+                (unsigned)g->mux[1], (unsigned)g->mux[2]);
+   }
+   if (g->has83) {
+      popc = 0UL;
+      for (sy = 0UL; sy<=3UL; sy++) cnt[sy] = 0UL;
+      for (idx = 1UL; idx<=168UL; idx++) {
+         if ((g->mask[(idx-1UL)/8UL]>>((idx-1UL)%8UL))&1U) {
+            sy = idx<=32UL ? 0UL : idx<=72UL ? 1UL : idx<=104UL ? 2UL : 3UL;
+            ++cnt[sy];
+            ++popc;
+         }
+      } /* end for */
+      gxadd(h, sizeof(h), &n,
+                "%s\"n\":{\"gps\":%u,\"gal\":%u,\"glo\":%u,\"bds\":%u}",
+                g->has82 ? "," : "", (unsigned)cnt[0], (unsigned)cnt[1],
+                (unsigned)cnt[2], (unsigned)cnt[3]);
+      first = 1;
+      for (i = 0UL; i<=3UL; i++) {
+         if (g->cno[i]!=0xFFU) {
+            gxadd(h, sizeof(h), &n, first ? ",\"cno\":{\"%s\":%u" : ",\"%s\":%u",
+                sysname[i], (unsigned)g->cno[i]);
+            first = 0;
+         }
+      } /* end for */
+      if (!first) gxadd(h, sizeof(h), &n, "}");
+      if (popc>0UL) {
+         gxadd(h, sizeof(h), &n, ",\"sv\":\"");
+         slot = 0UL;
+         for (idx = 1UL; idx<=168UL; idx++) {
+            if ((g->mask[(idx-1UL)/8UL]>>((idx-1UL)%8UL))&1U) {
+               sy = idx<=32UL ? 0UL : idx<=72UL ? 1UL : idx<=104UL ? 2UL : 3UL;
+               gxadd(h, sizeof(h), &n, "%s%c%02u", slot ? "," : "", sysch[sy],
+                (unsigned)(idx-sysbase[sy]));
+               if (slot<32UL) {
+                  gxadd(h, sizeof(h), &n, ":%u",
+                (unsigned)((g->nib[slot/2UL]>>(4UL*(slot%2UL)))&15U));
+               }
+               ++slot;
+            }
+         } /* end for */
+         gxadd(h, sizeof(h), &n, "\"");
+      }
+      if (popc!=goodsats) gxadd(h, sizeof(h), &n, ",\"popc\":%u", (unsigned)popc);
+   }
+   gxadd(h, sizeof(h), &n, "}");
+   if (g->auth) gxadd(h, sizeof(h), &n, ",\"auth\":1");
+   if (g->hasmode) {
+      gxadd(h, sizeof(h), &n, ",\"gnssmode\":\"%02x%02x\"", (unsigned)g->mode[0],
+                (unsigned)g->mode[1]);
+   }
+   aprsstr_Append(s, s_len, h, sizeof(h));
+} /* end wrgnssx() */
 
 
 static void wrcsv(uint32_t sattime, const char typstr[],
@@ -519,6 +633,7 @@ static void wrcsv(uint32_t sattime, const char typstr[],
       aprsstr_Append(s, 4096ul, ",\"leaps\":", 10ul);
       aprsstr_IntToStr(leapsecs, 1UL, h, 4096ul);
       aprsstr_Append(s, 4096ul, h, 4096ul);
+      if (sondeaprs_pgnssx) wrgnssx(s, 4096ul, sondeaprs_pgnssx, goodsats);
       j = 0UL;
       while (j<xdatas.cnt) {
          aprsstr_Append(s, 4096ul, ",\"xdata", 8ul);
