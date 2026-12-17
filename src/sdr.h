@@ -104,6 +104,13 @@ struct sdr_RX {
    float ssbfg;
    float agcspeed;
    sdr_pFIR fir;
+   /* burst AFC (bafc.c). nco32 = 0: the legacy code path, bit-exact */
+   char nco32;      /* 1: own mixer loops with a 32-bit NCO = nomhz + burst AFC in Hz */
+   int32_t nomhz;   /* channel minus tuned centre in exact Hz (used if nco32) */
+   uint32_t dfc32;  /* its 32-bit phase increment, set at every sdr_getsdr() call */
+   uint32_t ph32;   /* its 32-bit phase (the legacy DDS index phase is not used) */
+   void * bafc;     /* burst AFC state (struct bafc_CH *), 0 = exact NCO without AFC */
+   uint16_t tapm;   /* analysis tap: sub-samples per output sample, 0 = none */
 };
 
 typedef struct sdr_RX * sdr_pRX;
@@ -120,6 +127,13 @@ extern char sdr_startsdr(char [], uint32_t, char [],
                 uint32_t, uint32_t, uint32_t, char, uint32_t);
 
 extern void sdr_genfir(float, float, uint32_t, sdr_pFIR *);
+
+/* IF IIR coefficient g (r1/r2 step; r3 uses 2g) that sdr_getsdr() uses for an
+   FM/AM channel of this IF width, for the burst AFC's analytic noise shape */
+extern float sdr_iirgain(uint32_t width);
+
+/* output samples produced since start (stream clock of the burst AFC) */
+extern uint64_t sdr_outcount(void);
 
 
 extern void sdr_BEGIN(void);

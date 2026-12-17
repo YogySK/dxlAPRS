@@ -26,6 +26,9 @@
 #ifndef sdr_H_
 #include "sdr.h"
 #endif
+#ifndef bafc_H_
+#include "bafc.h"
+#endif
 
 /* test rtl_tcp iq fm demodulator by OE5DXL */
 #define sdrtest_MAXCHANNELS 64
@@ -86,6 +89,9 @@ struct FREQTAB {
    uint32_t firlen;
    char modulation;
    sdr_pFIR fir;
+   int8_t bmode;    /* sdrcfg token b0 / b1, -1 = none (burst AFC, -b) */
+   char hint;       /* sdrcfg token t<L|S|C>, 0 = none */
+   int32_t homehz;  /* sdrcfg token h<+-Hz> (learned home offset), 0 = none */
 };
 
 struct STICKPARM;
@@ -654,6 +660,17 @@ static void Parms(void)
                Error(" -i <Hz>", 9ul);
             }
          }
+         else if (s[1U]=='b') {
+            /* burst AFC: 1 = all FM lines (unless b0), 2 = only lines with b1,
+                suffix v = BAFC event lines on stderr */
+            osi_NextArg(s, 1001ul);
+            if ((s[0U]=='0' || s[0U]=='1' || s[0U]=='2') && (s[1U]==0 || (s[1U]
+                =='v' && s[2U]==0))) {
+               bafc_mode = (int)((uint32_t)(uint8_t)s[0U]-48UL);
+               bafc_verbose = s[1U]=='v';
+            }
+            else Error(" -b 0|1|2[v]", 13ul);
+         }
          else if (s[1U]=='v') verb = 1;
          else if (s[1U]=='k') reconn = 1;
          else if (s[1U]=='e') watermark = 1;
@@ -735,6 +752,16 @@ pu load, if number is reached,", 80ul);
 isten to become active", 72ul);
                osi_WrStrLn(" -B <samples>        sound samples sent at once. \
 With UDP take care: double number of bytes with 16bit PCM", 107ul);
+               osi_WrStrLn(" -b 1|2[v]           burst AFC for FM sondes (defa\
+ult off = classic AFC):", 200ul);
+               osi_WrStrLn("                       1: all f lines with AFC>0 \
+(not lines with token b0),", 200ul);
+               osi_WrStrLn("                       2: only f lines with token\
+ b1 (pilot). AFC-range is then", 200ul);
+               osi_WrStrLn("                       the window +-kHz, the NCO \
+is exact Hz, -v shows <kHz>/<Hz><I|A|L|H>", 200ul);
+               osi_WrStrLn("                       v: BAFC event lines on std\
+err (debug/bench)", 200ul);
                osi_WrStrLn(" -c <configfilename> read channels config from fi\
 le (sdrcfg.txt)", 65ul);
                osi_WrStrLn(" -c <ip:port>        read channels config from UD\
@@ -846,6 +873,12 @@ F-width> low cpu usage scanner", 80ul);
 dth>+<FIR-width>[,<FIR-lenght>] default length=32, max=2048", 109ul);
                osi_WrStrLn("    works on AM,FM,IQ-demod  f 145.800 0 80 90 12\
 000+10000,64", 62ul);
+               osi_WrStrLn("  f line tokens after <IF-width> (used with -b, i\
+gnored otherwise):", 200ul);
+               osi_WrStrLn("    b0|b1 burst AFC off/on for this line, h<+-Hz> \
+learned home offset,", 200ul);
+               osi_WrStrLn("    t<L|S|C> class hint (long/short bursts, contin\
+uous)  f 403.5 10 0 0 12000 b1", 200ul);
                osi_WrStrLn("", 1ul);
                osi_WrStrLn("  example:", 11ul);
                osi_WrStrLn("    p 5 50", 11ul);
@@ -962,8 +995,10 @@ static void centerfreq(const struct FREQTAB freq[], uint32_t freq_len)
    double fhzo;
    double fhz;
    double khz;
+   struct bafc_CFG bcfg;
    struct SQUELCH * anonym;
    midfreq = 0UL;
+   bafc_newgen();
    i = 0UL;
    max0 = 0UL;
    min0 = X2C_max_longcard;
@@ -1046,10 +1081,32 @@ static void centerfreq(const struct FREQTAB freq[], uint32_t freq_len)
                 WrStrLn("n m h d fr"); */
             rxx[i].maxafc = (int32_t)freq[i].afc;
             rxx[i].agc = freq[i].agc;
+            /* burst AFC (-b): fine NCO in exact Hz, state keyed by frequency */
+            rxx[i].nomhz = (int32_t)(freq[i].hz-midfreq);
+            rxx[i].nco32 = (bafc_mode && freq[i].modulation=='f')
+                && (bafc_mode==1 ? freq[i].bmode!=0 : freq[i].bmode==1);
+            rxx[i].bafc = 0;
+            if (rxx[i].nco32) {
+               rxx[i].afckhz = 0L;
+               rxx[i].median = 0L;
+               if (freq[i].afc>0UL && freq[i].afc<=200UL) {
+                  bcfg.hz = freq[i].hz;
+                  bcfg.wHz = (int32_t)(freq[i].afc*1000UL);
+                  bcfg.homeHz = freq[i].homehz;
+                  bcfg.hint = freq[i].hint;
+                  bcfg.iqrate = iqrate;
+                  bcfg.outrate = samphz;
+                  bcfg.g = sdr_iirgain(freq[i].width);
+                  rxx[i].bafc = (void *)bafc_bind(freq[i].hz);
+                  bafc_setup((struct bafc_CH *)rxx[i].bafc, &bcfg);
+               }
+            }
             ++freqcau; /* channels without scanners */
          }
          else {
             /*scanner */
+            rxx[i].nco32 = 0;
+            rxx[i].bafc = 0;
             { /* with */
                struct SQUELCH * anonym = &squelchs[i];
                fhzo = (double)((int32_t)freq[i].afc-(int32_t)
@@ -1080,6 +1137,7 @@ static void centerfreq(const struct FREQTAB freq[], uint32_t freq_len)
       }
       prx[i] = 0;
    }
+   bafc_endgen(sdr_outcount(), samphz);
    if (midfreq<10000UL) osi_WerrLn("no valid frequency", 19ul);
    else if (midfreq!=lastmidfreq) {
       setstickparm(1UL, midfreq);
@@ -1112,6 +1170,10 @@ static void setconfig(const char b[], uint32_t b_len, int32_t len)
    char li[256];
    struct FREQTAB freq[64];
    char mo;
+   int8_t tbmode;
+   char thint;
+   int32_t thome;
+   int32_t ti;
    freqc = 0UL;
    memset((char *)freq,(char)0,sizeof(struct FREQTAB [64]));
    /*  IF (len>0) & (len<HIGH(b)) & (b[len-1]>=" ") THEN b[len-1]:=0C END; */
@@ -1234,8 +1296,35 @@ static void setconfig(const char b[], uint32_t b_len, int32_t len)
                }
             }
             /*fir  */
+            /* burst AFC tokens b0|b1 h<+-Hz> t<L|S|C>; parsed always, used with -b */
+            tbmode = -1;
+            thint = 0;
+            thome = 0L;
+            for (;;) {
+               skip(li, 256ul, &i);
+               if (li[i]==0) break;
+               if (li[i]=='b' && (li[i+1UL]=='0' || li[i+1UL]=='1')) {
+                  tbmode = (int8_t)(li[i+1UL]=='1');
+                  i += 2UL;
+               }
+               else if (li[i]=='h') {
+                  ++i;
+                  if (li[i]=='+') ++i;
+                  int0(li, 256ul, &i, &ti, &ok0);
+                  if (ok0) thome = ti;
+               }
+               else if (li[i]=='t') {
+                  ++i;
+                  if ((X2C_CAP(li[i])=='L' || X2C_CAP(li[i])=='S') || X2C_CAP(li[i])
+                =='C') thint = X2C_CAP(li[i]);
+               }
+               while ((uint8_t)li[i]>' ') ++i; /* rest of an unknown token */
+            }
             if (freqc>63UL) osi_WerrLn("freq table full", 16ul);
             else {
+               freq[freqc].bmode = tbmode;
+               freq[freqc].hint = thint;
+               freq[freqc].homehz = thome;
                x = x+offset;
                if (x<=0.0 || x>=2.147483E+6) {
                   osi_WerrLn("freq out of range", 18ul);
@@ -1300,6 +1389,7 @@ static void showrssi(void)
 {
    uint32_t j;
    uint32_t i;
+   float afc;
    char s[31];
    i = 0UL;
    while (prx[i]) {
@@ -1316,8 +1406,23 @@ static void showrssi(void)
          osi_Werr(s, 31ul);
          if (rxx[j].modulation=='f') {
             osi_Werr(" ", 2ul);
-            aprsstr_IntToStr(rxx[j].afckhz, 0UL, s, 31ul);
-            osi_Werr(s, 31ul);
+            if (rxx[j].nco32) {
+               /* burst AFC: <kHz>/<Hz><state>, e.g. 2/2150L (kHz first so
+                old parsers still read an integer kHz) */
+               afc = bafc_afchz((struct bafc_CH *)rxx[j].bafc);
+               aprsstr_IntToStr((int32_t)lroundf(afc*0.001f), 0UL, s, 31ul);
+               osi_Werr(s, 31ul);
+               osi_Werr("/", 2ul);
+               aprsstr_IntToStr((int32_t)lroundf(afc), 0UL, s, 31ul);
+               osi_Werr(s, 31ul);
+               s[0U] = bafc_state((struct bafc_CH *)rxx[j].bafc);
+               s[1U] = 0;
+               osi_Werr(s, 31ul);
+            }
+            else {
+               aprsstr_IntToStr(rxx[j].afckhz, 0UL, s, 31ul);
+               osi_Werr(s, 31ul);
+            }
          }
          osi_Werr(" ", 2ul);
       }
@@ -1405,9 +1510,15 @@ static void sendwater(void)
             card32send(anonym->waterdat, 40ul, 6UL, anonym->hz10);
             p += 5UL;
             anonym->waterdat[10U] = *(uint8_t *)"a";
+            if (rxx[j].nco32) {
+               /* burst AFC: window and correction in real kHz */
+               v = (int32_t)lroundf(bafc_afchz((struct bafc_CH *)rxx[j].bafc)
+                *0.001f);
+            }
+            else v = rxx[j].afckhz;
             card32send(anonym->waterdat, 40ul, 11UL,
                 (uint32_t)(X2C_LSH((uint32_t)rxx[j].maxafc,32,
-                16)|(uint32_t)rxx[j].afckhz&0xFFFFUL));
+                16)|(uint32_t)v&0xFFFFUL));
             p += 5UL;
             anonym->waterdat[15U] = *(uint8_t *)"r";
             /*      v:=VAL(INTEGER,
@@ -1728,6 +1839,10 @@ extern int main(int argc, char **argv)
                               anonym->mutlev = 1.0f;
                            }
                         }
+                     }
+                     if (rxx[ix].bafc && anonym->wakeness>0L) {
+                        anonym->wakeness = 0L;
+                /* burst AFC channels never sleep (it watches the IF, not the squelch) */
                      }
                      if (anonym->peakrssi<rxx[ix].rssi) {
                         anonym->peakrssi = rxx[ix].rssi;

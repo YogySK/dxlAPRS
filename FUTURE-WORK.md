@@ -83,6 +83,26 @@ Frames that carry a CRC-good 0x82 or 0x83 block (exact lengths as above) get new
 - `-v` adds ` DOP(V/H/T):0.77/0.49/0.44` after the 0x82 UTC time.
 - Implementation: `decoders41()` fills a per-frame `struct sondeaprs_GNSSX` and points `sondeaprs_pgnssx` at it only around its own `senddata()` call. `wrcsv()` appends the keys only while that pointer is set, so other sonde types cannot pick up stale values.
 
+### sdrtst Burst AFC (bafc.c, sdr.c, sdrtest.c) — `-b`
+- New opt-in AFC for FM sondes, designed for ~1 s bursts (RS41) and short bursts (M10/M20) as well as
+  continuous sondes; details, options and output formats in `doc/BURST-AFC.md`
+- `-b 1` all `f` lines (except token `b0`), `-b 2` only lines with token `b1` (pilot); suffix `v` = event lines
+- Without `-b` sdrtst is bit-exact with the previous binary (classic AFC, DDS grid, all outputs) and runs
+  the unchanged classic channel loop (same CPU)
+- Exact-Hz 32-bit NCO on burst-AFC lines (no DDS-grid floor), AFC column = window ±kHz
+- One frequency estimate per burst from a wide "analysis tap" of the IF filter (acquires anywhere in
+  the window from one burst), NCO moves only between bursts, holds through silence, stationary CW
+  spurs learned and masked, analysis-tap images blacklisted, stationary non-sonde emitters released
+- Each channel owns its window: a sonde in the adjacent channel or a stronger one just outside the window
+  neither captures nor blocks the AFC
+- Two sondes in one window: the one nearer the channel's home wins (unless > 6 dB weaker), also when
+  the other one was on the air first; a sonde's own tones are never learned as spur lines (lines must
+  be present in single blocks most of the time, not only when the detector is OFF)
+- Freezes on dead input (an rtl_tcp bridge's stall filler, zeros) or a collapsed noise level and resumes
+  with the loop state it had when real IQ returns
+- sdrcfg tokens `b0|b1`, `h<±Hz>` (learned home), `t<L|S|C>` (class hint); old binaries ignore them
+- `-v`: `<rssi>dB:<medmed> <kHz>/<Hz><I|A|L|H>`; watermark `a` in real kHz (sondeudp/sondemod unchanged)
+
 ### YogyFeeder Pipeline (separate repo)
 - `satdb[]` per-satellite signal levels: parsed, forwarded to YogyTracker
 - `xdata[]` raw auxiliary frames: parsed (xdata, xdata1, xdata2), forwarded
@@ -106,3 +126,16 @@ Confirmed not present in the M20 frame structure. Unlike M10 which has satellite
 
 ### MEISEI PTU Enhancement
 The MEISEI/IMS100 decoder may have additional PTU fields that could be extracted. Low priority.
+
+### Burst AFC, later steps (after v1)
+- Decoder confirmation: sondeudp reports the residual offset of every CRC-valid frame (`-X`), sdrtst
+  fences its estimator with it, learns the sonde type for certain and drops non-sonde FSK bursters
+- sondeudp frame-locked DC canceller (independent of the AFC)
+- Station LO learning from RS41 locks and automatic `--ppm` in the bridge; per-channel home learning
+  (`h` token) in YogyFeeder
+- Bounded drift extrapolation during HOLD (only if field data show a benefit)
+- Burst detector as "signal present" status / squelch for parked scanner slots; spectrum export
+- Check the M10/M20 spectrum and deviation on a recording (sets the shape-gate margins)
+- Measure the `-b` CPU on the R5C (Cortex-A55); on x86 `-b 1` is about 1.15 x the classic binary at
+  2.048 MS/s with 5 channels
+- miri_tcp_bridge: report device stalls explicitly (sdrtst now detects the repeated-sample filler)
