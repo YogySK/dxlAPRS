@@ -64,7 +64,10 @@ Example: `f 403.500 10 0 0 12000 b1 tS`.
     bandwidth, `pk` = 3-bin share, `e` = offset from the NCO, `abs` = estimate relative to the
     nominal, `rate` = drift in kHz/min (Theil-Sen over 60 s). Rejections: G2 duration, G3 SNR,
     G4 shape (OBW/3-bin share), G5 window, G6 blacklisted jump target.
-  - `nco afc= st= why=acquire|rejump|confirm|track|relock|outliers|revert|home`
+  - `nco afc= st= why=acquire|rejump|confirm|track|relock|outliers|prefer|revert|home`
+  - `feval …`: like `eval`, for a burst of another sonde in the window seen by the second detector
+    while LOCKED (step 5); `prefer abs= snr= locked= home=`: the home preference takes it (step 8);
+    `noprefer f= s=`: a preference jump was not confirmed
   - `line f= hw= snr=` / `line- f=`: stationary narrow line learned / forgotten (`f` relative to the
     nominal)
   - `blacklist f= s=`, `ignore …`, `hold afc=`, `idle afc=`, `static f= …`, `static- f= …`
@@ -92,14 +95,24 @@ Example: `f 403.500 10 0 0 12000 b1 tS`.
    the whole analysis band at both rates), N0 from the 30th percentile of a 64-block EMA spectrum,
    slow ±2 dB adaptation in quiet periods.
 4. **Lines.** Stationary narrow lines (CW spurs) are learned in blocks without a burst in progress
-   (never inside the tracked sonde's hump) and masked everywhere, images ±f_a included. A strong
-   unmapped spur that keeps the detector ON for 5 s without an accepted evaluation is learned from
-   ON blocks too (deadlock guard), but only if it is hot in ≥ 97 % of them (a stationary CW; the
-   tones of a neighbour sonde whose bursts fill the gaps of the wanted one are not).
+   anywhere in the window (never inside the tracked sonde's hump) and masked everywhere, images
+   ±f_a included. A line must also be **present in single blocks** (power > 1.5 × the noise level)
+   in ≥ 80 % of *all* blocks over ~2 s, ON or OFF: a CW of ≥ +5 dB per bin is at 0.83–1.0, a sonde
+   tone at most its duty (RS41 ≤ 0.69). This keeps a sonde's own tones out of the map also when the
+   detector does not see that sonde (outside the window, its preamble tones trimmed away, or
+   locked elsewhere); a learned line is kept only while it stays ≥ 75 % present, so anything
+   bursty learned by mistake is forgotten after 60 s. Lines are learned only within ±(W + 2 kHz)
+   of the nominal, where OFF is actually observed. A strong unmapped spur that keeps the detector ON
+   for 5 s without an accepted evaluation is learned from ON blocks too (deadlock guard), but only if
+   it is hot in ≥ 97 % of them (a stationary CW; the tones of a neighbour sonde whose bursts fill the
+   gaps of the wanted one are not).
 5. **Bursts.** ON/OFF segmentation on the trimmed mean per-bin SNR of the window (or of the locked
-   hump), never beyond ±(W + 2 kHz), fragments within 25 ms merged. One estimate per burst: centroid
-   of the picked hump in the accumulated per-bin SNR spectrum over 2 × OBW80 (≥ 9 kHz), CW-like lines
-   (> 30× the local median) clipped, masked lines filled from their mirror about the NCO.
+   hump), never beyond ±(W + 2 kHz), fragments within 25 ms merged. While LOCKED a second detector
+   watches the whole window: the line map learns only while both are OFF, and its bursts are
+   evaluated as another sonde (outside the locked hump, acquisition gates) for the home preference.
+   One estimate per burst: centroid of the picked hump in the accumulated per-bin SNR spectrum over
+   2 × OBW80 (≥ 9 kHz), CW-like lines (> 30× the local median) clipped, masked lines filled from their
+   mirror about the NCO.
 6. **Spectral ownership.** A channel owns its window ±W. The hump pick takes the highest local
    maximum of the 3 kHz boxcar spectrum that lies in the window (+ the G5 margin) and stands out by
    ≥ 20 % of its height (topographic prominence), so the skirt of a stronger hump outside the window
@@ -118,6 +131,14 @@ Example: `f 403.500 10 0 0 12000 b1 tS`.
    moves only after a burst has ended or at a segment boundary of a continuous signal: never inside a
    frame, never on noise. An unconfirmed jump is reverted and blacklisted for 120 s (analysis-tap
    images). In ACQUIRE a clearly weaker burst elsewhere (−3 dB) does not displace the jump target.
+   **Home preference** (two sondes in one window): the channel's home (nominal + `h`) is the prior
+   for the sonde it is meant for. A sonde ≥ 3 kHz nearer home than the locked one and not more than
+   6 dB weaker, seen twice within 10 s (estimates within 1 kHz), takes the AFC (`prefer`, then
+   ACQUIRE as usual); if it is not confirmed the AFC returns to the lock without a blacklist entry
+   and does not prefer that frequency again for 30 s. In ACQUIRE a burst elsewhere does not re-jump
+   away from a target that is clearly nearer home, and when overlapping bursts put a stronger hump
+   (≤ 6 dB) clearly farther from home, a hump at the target still confirms it. Otherwise the first
+   sonde keeps the lock.
    A continuous lock that stays within ±1 dB / ±100 Hz (30 s means) for 20 min is released as a
    stationary emitter and masked until its level changes by 3 dB.
 9. **Dead or collapsed input.** `sdr.c` flags an IQ block whose samples repeat (≥ 90 % of every 8th
@@ -147,9 +168,9 @@ nearer than about 8 kHz to the wanted sonde (RS41) cannot be separated by any sp
 ## CPU
 
 x86-64 (WSL, gcc 12 -O2), 2.048 MS/s, 5 channels W 10, squelch 0 (burst-AFC channels never sleep):
-`-b 1` costs about 1.15 × the classic binary (fine NCO and tap about +4 %, analysis about +11 %); without
-`-b` the cost is unchanged. 10 MS/s, one channel W 25: see the commit message. Not yet measured on the
-R5C (Cortex-A55).
+`-b 1` costs about 1.17 × the classic binary (fine NCO and tap about +4 %, analysis about +12 %, of it ~1 %
+for the second detector while LOCKED); without `-b` the cost is unchanged. 10 MS/s, one channel W 25:
+about 1.04 ×. Not yet measured on the R5C (Cortex-A55).
 
 ## Known limits
 
@@ -160,6 +181,16 @@ R5C (Cortex-A55).
   lock by up to ~0.8 kHz (inside its ±1.5 kHz lock band); for RS41 the same case stays ≤ 70 Hz.
 - A non-sonde FSK burster inside the window can be acquired (decoder/CRC confirmation is a later
   step).
+- Two sondes in one window: the one nearer home wins (see step 8). A sonde locked more than 3 kHz
+  from home therefore gives way to another one nearer home that is at most 6 dB weaker; with the
+  station LO uncorrected and no learned `h`, "nearer home" is judged on the received frequency.
+  While the first sonde holds the lock the newcomer's first 2 bursts are not centred (2–3 frames).
+- A sonde is not followed outside ±W (spectral ownership). On the 10 MS/s pilot use W 25: with
+  W 14 a sonde 15–21 kHz from the channel stays where the wide IF happens to decode it, while the
+  classic ±97 kHz step AFC follows it.
+- A continuous sonde (or RS41 extended frames, ~93 % duty) is as "present" as a CW; its tones are
+  kept out of the line map only by the OFF gating and the line-width test, so one at the edge of
+  ±(W + 2 kHz) that the detector does not see may still get lines learned.
 - The centroid carries the frame's data bias (RS41: about −20…−40 Hz).
 - A stronger sonde just outside the window (or in the adjacent channel, nearer than its nominal)
   biases the estimate of the wanted one inward by up to about 1.5 kHz (the region ends where the

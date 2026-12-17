@@ -60,6 +60,9 @@ This fork (`YogySK/dxlAPRS`) adds extended JSON output fields for the YogyTracke
   spurs learned and masked, analysis-tap images blacklisted, stationary non-sonde emitters released
 - Each channel owns its window: a sonde in the adjacent channel or a stronger one just outside the window
   neither captures nor blocks the AFC
+- Two sondes in one window: the one nearer the channel's home wins (unless > 6 dB weaker), also when
+  the other one was on the air first; a sonde's own tones are never learned as spur lines (lines must
+  be present in single blocks most of the time, not only when the detector is OFF)
 - Freezes on dead input (an rtl_tcp bridge's stall filler, zeros) or a collapsed noise level and resumes
   with the loop state it had when real IQ returns
 - sdrcfg tokens `b0|b1`, `h<±Hz>` (learned home), `t<L|S|C>` (class hint); old binaries ignore them

@@ -93,6 +93,23 @@ int bafc_deadin = 0;
 #define LINE_PERSIST_STUCK 0.97f
 #define LINE_TAU_S 2.0f         /* ... over ~2 s of OFF time */
 #define LINE_FORGET_S 60.0
+/* Line presence (verifier, 2026-12-17). OFF-only learning was not enough:
+   whenever the detector does not see a sonde, its tones pass LINE_PERSIST
+   (RS41: carrier on 60 % plus the G EMA tail, 0.7-0.86 of the OFF updates).
+   Cases: a second sonde in the window while the lock watched only its own
+   hump; a sonde outside the detection band; the RS41 preamble, whose two
+   tones the 3 % trim removes from q while G freezes them hot over the ON
+   run. The learned tones were refreshed by the sonde itself, never forgotten,
+   and masked it (no acquisition, or a 0.5-2.3 kHz bias). Now a line must also
+   be present in single blocks (P > PRES_K N0 H) in >= PRES_MIN of ALL blocks
+   (EMA over LINE_TAU_S, ON or OFF): a CW of >= +5 dB per bin is at 0.83-1.0
+   (Rician), a bursty sonde tone at most its duty plus the noise share,
+   RS41 <= 0.69. A learned line is kept ("seen") only while >= PRES_KEEP, so
+   anything bursty learned by mistake is forgotten after LINE_FORGET_S. Lines
+   are learned only where OFF is observed: +-(W + DET_EDGE) around the nominal */
+#define PRES_K 1.5f
+#define PRES_MIN 0.8f
+#define PRES_KEEP 0.75f
 #define LINE_CORE 5             /* -20 dB core <= 5 bins (Hann CW: 3-4) */
 #define LINE_MAXHW 8
 #define MIN_DUR 0.025f          /* G2 */
@@ -170,6 +187,31 @@ int bafc_deadin = 0;
    the NCO ping-pong until the jump limit (bench A5c) */
 #define JUMP_DB 3.0f
 #define JUMPWIN_S 10.0
+/* Home preference (verifier, 2026-12-17): with two sondes in the window the
+   first one on the air was kept for good (design 5.3), so a sonde 9-17 kHz
+   off the channel that came first took the AFC away from the wanted one on
+   the nominal, which the classic AFC keeps decoding. The channel's home
+   (nominal + learned h offset) is the best prior for the sonde it is meant
+   for: a sonde clearly nearer home (by PREF_HZ) and not much weaker
+   (>= PREF_DB below) is preferred. While LOCKED the window is watched by a
+   second detector (the lock's own detector sees only its hump); a foreign
+   sonde that wins twice within PREF_WIN_S (estimates within OUTL_HZ) gets a
+   jump (then ACQUIRE as usual). In ACQUIRE a burst elsewhere does not
+   re-jump away from a target that is clearly nearer home, and when the
+   strongest hump of a burst lies clearly farther from home than the target
+   (overlapping bursts of the two sondes), a hump at the target at most
+   PREF_DB below it confirms the target */
+#define PREF_HZ 3000.0f
+#define PREF_DB 6.0f
+#define PREF_K 0.2512f          /* PREF_DB as a power ratio */
+#define PREF_WIN_S 10.0
+/* a preference jump that is not confirmed is reverted WITHOUT a blacklist
+   entry (the target was seen twice and may well be the wanted sonde: a
+   blacklist would also block its acquisition in HOLD for 120 s); only
+   further preference jumps toward it (+-BL_HZ) wait PREF_HOLD_S */
+#define PREF_HOLD_S 30.0
+#define MAXNP 4
+#define LSH_EMA 0.3f            /* locked sonde's hump SNR (dB), per burst */
 #define OUTL_HZ 1000.0f         /* LOCKED: 2 outliers agreeing within 1 kHz */
 #define LOCK2HOLD_S 5.0
 #define HOME_S 1200.0           /* HOLD: after 20 min silence slew home */
@@ -211,6 +253,16 @@ struct bbl { float f; double until; };
 struct bstat { float f; float hw; float shdb; int used; };
 struct bacc { double t; float abs; };
 
+/* one burst detector: ON/OFF segmentation and the burst's accumulated
+   spectrum. d[0] drives the loop (the window, or the locked hump while
+   LOCKED); d[1] watches the window while LOCKED (foreign sondes, line-map
+   gate) */
+struct bdet {
+   int seg, oncnt, offcnt, npend, nacc, nseg, waitblk;
+   double t_on, t_off, t_seg;
+   float *S, *pend;
+};
+
 struct bafc_CH {
    uint32_t hz;
    int used;
@@ -228,7 +280,7 @@ struct bafc_CH {
    /* buffers (one allocation) */
    float *mem;
    float *xr, *xi, *wr, *wi, *win, *hsh, *hsh0, *hsig, *radp;
-   float *A, *G, *ind, *S, *P, *Q, *Qd, *Qr, *tmp, *pend, *inv, *bx;
+   float *A, *G, *ind, *P, *Q, *Qd, *Qr, *tmp, *inv, *bx, *pres;
    unsigned char *mask;
    int fill;
    /* noise */
@@ -237,12 +289,16 @@ struct bafc_CH {
    long goff;                  /* OFF blocks seen by the line map */
    long adaptn;
    /* segmentation */
-   int seg, oncnt, offcnt, npend, nacc, nseg, waitblk;
-   double t_on, t_off, t_seg;
+   struct bdet d[2];
    /* loop */
-   float afc, pre, jabs, outl, jsh;
+   float afc, pre, jabs, outl, jsh, lsh;
    int state, prevstate, cls, confirm, noutl;
    double t_conf, t_acc, t_burst, t_home, t_outl;
+   /* foreign sonde seen by d[1] while LOCKED (home preference) */
+   float forabs;
+   int nfor, jpref;
+   double t_for, t_facc;
+   struct bbl np[MAXNP];       /* preference jumps that were not confirmed */
    double jt[MAXJUMPS];
    int jn;
    struct bline ln[MAXLINES];
@@ -506,6 +562,12 @@ static int fbin(const struct bafc_CH *b, float f)
    return b->N/2+(int)lrintf(f/b->binhz);
 }
 
+static void detreset(struct bdet *d)
+{
+   d->seg = SG_OFF;
+   d->oncnt = d->offcnt = d->npend = d->nacc = 0;
+}
+
 /* --------------------------------------------------------------- pool API */
 
 void bafc_newgen(void)
@@ -611,7 +673,7 @@ void bafc_setup(struct bafc_CH *b, const struct bafc_CFG *c)
    while ((float)N<fa/BIN_HZ && N<MAXN) N *= 2;
    if (!b->mem || N!=b->N || m!=b->m || fa!=b->fa || c->iqrate!=b->iqrate
        || c->g!=b->g) {
-      size_t nf = (size_t)N*24;
+      size_t nf = (size_t)N*29;
       float *mem = (float *)calloc(nf*sizeof(float)+(size_t)N, 1);
       if (!mem) return;
       free(b->mem);
@@ -619,11 +681,14 @@ void bafc_setup(struct bafc_CH *b, const struct bafc_CFG *c)
       b->xr = mem; b->xi = mem+N; b->wr = mem+2*N; b->wi = mem+3*N;
       b->win = mem+4*N; b->hsh = mem+5*N; b->hsh0 = mem+6*N;
       b->hsig = mem+7*N; b->radp = mem+8*N; b->A = mem+9*N;
-      b->G = mem+10*N; b->ind = mem+11*N; b->S = mem+12*N;
+      b->G = mem+10*N; b->ind = mem+11*N; b->d[0].S = mem+12*N;
       b->P = mem+13*N; b->Q = mem+14*N; b->Qd = mem+15*N;
-      b->Qr = mem+16*N; b->tmp = mem+17*N; b->pend = mem+18*N; /* 3N */
+      b->Qr = mem+16*N; b->tmp = mem+17*N; b->d[0].pend = mem+18*N; /* 3N */
       b->inv = mem+22*N;   /* 1/(N0 Hshape), refreshed with N0 */
       b->bx = mem+23*N;    /* boxcar-smoothed burst spectrum (evaluate) */
+      b->pres = mem+24*N;  /* line presence over all blocks */
+      b->d[1].S = mem+25*N;
+      b->d[1].pend = mem+26*N;   /* 3N */
       /* mem+21N: bench shape dump; mem+22N: inv */
       b->mask = (unsigned char *)(mem+nf);
       b->N = N; b->m = m; b->fa = fa;
@@ -657,7 +722,8 @@ void bafc_setup(struct bafc_CH *b, const struct bafc_CFG *c)
       }
       /* spectral state restarts; loop state, lines, blacklist are kept */
       b->fill = 0; b->blk = 0; b->goff = 0; b->adaptn = 0; b->n0 = 0.0f;
-      b->seg = SG_OFF; b->oncnt = b->offcnt = b->npend = b->nacc = 0;
+      detreset(&b->d[0]);
+      detreset(&b->d[1]);
       b->frz = 0; b->rebase = 0; b->blkdead = 0;
    }
    b->iqrate = c->iqrate;
@@ -702,6 +768,7 @@ static void move(struct bafc_CH *b, float x, const char *why)
    if (d) {
       int j;
       shiftarr(b->ind, b->N, d, 0.0f);
+      shiftarr(b->pres, b->N, d, 0.0f);
       shiftarr(b->G, b->N, d, 0.0f);
       for (j = 0; j<b->N; j++) {
          if (b->G[j]==0.0f) b->G[j] = b->n0*b->hsh[j];
@@ -730,10 +797,11 @@ static int jumpsok(struct bafc_CH *b)
 
 static void classify(struct bafc_CH *b, float dur);
 
-static void jump(struct bafc_CH *b, float target, float shdb, const char *why)
+static int jump(struct bafc_CH *b, float target, float shdb, const char *why)
 {
-   if (!jumpsok(b)) return;
+   if (!jumpsok(b)) return 0;
    b->jsh = shdb;
+   b->jpref = 0;
    if (b->state!=ST_A) {
       /* a new signal: its class is learned afresh from this burst on (a
          released continuous emitter must not leave class C behind) */
@@ -751,6 +819,18 @@ static void jump(struct bafc_CH *b, float target, float shdb, const char *why)
    b->confirm = 1;
    b->t_conf = b->now;
    move(b, target, why);
+   return 1;
+}
+
+/* home preference between two sondes (abs Hz, hump SNR dB): +1 the first
+   one is clearly nearer home and not much weaker, -1 the second one is,
+   0 neither (see PREF_HZ) */
+static int homepref(const struct bafc_CH *b, float a1, float s1, float a2, float s2)
+{
+   float h1 = fabsf(a1-b->home), h2 = fabsf(a2-b->home);
+   if (h1<=h2-PREF_HZ && s1>=s2-PREF_DB) return 1;
+   if (h2<=h1-PREF_HZ && s2>=s1-PREF_DB) return -1;
+   return 0;
 }
 
 static int blacklisted(struct bafc_CH *b, float f)
@@ -867,6 +947,8 @@ static void loop(struct bafc_CH *b, float e, float abs, float sh, float obw)
       b->t_acc = b->now;
       if (fabsf(e)<=lb) {
          b->state = ST_L;
+         b->lsh = shdb;
+         b->nfor = 0;
          move(b, b->afc+alpha(b)*clampf(e, -capf(b), capf(b)), "relock");
       }
       else jump(b, abs, shdb, "acquire");
@@ -876,16 +958,25 @@ static void loop(struct bafc_CH *b, float e, float abs, float sh, float obw)
       if (fabsf(e)<=lb) {
          b->confirm++;
          b->t_conf = b->now;
-         if (b->confirm>=2) b->state = ST_L;
+         if (b->confirm>=2) {
+            b->state = ST_L;
+            b->lsh = shdb;
+            b->nfor = 0;
+            b->jpref = 0;
+         }
          move(b, b->afc+0.5f*e, "confirm");
       }
-      else if (shdb>=b->jsh-JUMP_DB) jump(b, abs, shdb, "rejump");
-      else ev(b, "ignore abs=%+.0f snr=%.1f target=%+.0f/%.1f", abs, shdb, b->jabs, b->jsh);
+      else {
+         int hp = homepref(b, abs, shdb, b->jabs, b->jsh);
+         if (hp>0 || (hp==0 && shdb>=b->jsh-JUMP_DB)) jump(b, abs, shdb, "rejump");
+         else ev(b, "ignore abs=%+.0f snr=%.1f target=%+.0f/%.1f", abs, shdb, b->jabs, b->jsh);
+      }
       break;
    case ST_L:
       if (fabsf(e)<=lb) {
          b->t_acc = b->now;
          b->noutl = 0;
+         b->lsh += (shdb-b->lsh)*LSH_EMA;
          move(b, b->afc+alpha(b)*clampf(e, -capf(b), capf(b)), "track");
          /* static-emitter guard: a continuous lock that never changes */
          if (b->cls==CL_C) {
@@ -937,6 +1028,30 @@ static void loop(struct bafc_CH *b, float e, float abs, float sh, float obw)
       break;
    }
    rate_update(b, abs);
+}
+
+/* an accepted estimate of d[1] while LOCKED: another sonde in the window
+   (outside the locked hump). It takes over only by the home preference,
+   seen twice (within OUTL_HZ, PREF_WIN_S); otherwise the lock stays (design
+   5.3: the other sonde's bursts do not move the loop) */
+static void foreign(struct bafc_CH *b, float abs, float shdb)
+{
+   int i;
+   if (homepref(b, abs, shdb, b->afc, b->lsh)<=0) return;
+   for (i = 0; i<MAXNP; i++) {
+      if (b->np[i].until>b->now && fabsf(b->np[i].f-abs)<=BL_HZ) return;
+   }
+   if (b->nfor && fabsf(abs-b->forabs)<=OUTL_HZ && b->now-b->t_for<=PREF_WIN_S) {
+      float x = 0.5f*(abs+b->forabs);
+      b->nfor = 0;
+      ev(b, "prefer abs=%+.0f snr=%.1f locked=%+.0f/%.1f home=%.0f", x, shdb, b->afc, b->lsh, b->home);
+      if (jump(b, x, shdb, "prefer")) b->jpref = 1;
+   }
+   else {
+      b->nfor = 1;
+      b->forabs = abs;
+      b->t_for = b->now;
+   }
 }
 
 /* -------------------------------------------------------------- estimator */
@@ -1003,22 +1118,26 @@ static int valley(const struct bafc_CH *b, int kpk, int dir, float best, float s
    return end;
 }
 
-static void evaluate(struct bafc_CH *b, int segm)
+static void evaluate(struct bafc_CH *b, struct bdet *d, int segm)
 {
-   int k0 = b->k0, k1 = b->k1, n = b->nacc, j, i, nb, kpk, it;
-   int c0, c1, w0, w1, jl, jr, vl, vr, wl, wr, s0, s9;
+   int k0 = b->k0, k1 = b->k1, n = d->nacc, j, i, nb, kpk, it;
+   int c0, c1, w0, w1, jl, jr, vl, vr, wl, wr, s0, s9, x0, x1;
    float inv, n0 = b->n0, dur, best, lb, e, sh, obw, share3, absf, sum, s1;
    float win[9], hw, shthr, cum, tot, f10, f90, fc, m5, sgk;
    char rej = 0;
-   if (segm) dur = (float)(b->now-b->t_on);
-   else dur = (float)(b->t_off-b->t_on);
+   /* fo: d[1] while LOCKED, a foreign sonde in the window outside the
+      locked hump, judged like an acquisition (window, gates, blacklist) */
+   int fo = d==&b->d[1];
+   const char *evn = fo ? "feval" : "eval";
+   if (segm) dur = (float)(b->now-d->t_on);
+   else dur = (float)(d->t_off-d->t_on);
    if (n<1 || n0<=0.0f) {
-      ev(b, "eval st=%c cls=%c dur=%.3f n=%d acc=0 rej=G2", stc(b->state), clc(b->cls), dur, n);
+      ev(b, "%s st=%c cls=%c dur=%.3f n=%d acc=0 rej=G2", evn, stc(b->state), clc(b->cls), dur, n);
       return;
    }
    inv = 1.0f/(float)n;
    for (j = k0; j<=k1; j++) {
-      b->Q[j] = (b->S[j]*inv-n0*b->hsh[j])/(n0*b->hsig[j]);
+      b->Q[j] = (d->S[j]*inv-n0*b->hsh[j])/(n0*b->hsig[j]);
       b->Qr[j] = b->mask[j] ? 0.0f : b->Q[j];
    }
    /* masked bins: linear interpolation between the nearest unmasked bins */
@@ -1064,8 +1183,8 @@ static void evaluate(struct bafc_CH *b, int segm)
    /* candidate band: the window (+ the G5 margin) or, locked, the lock band
       around the NCO; only a prominent local maximum inside it is a hump */
    lb = lockband(b);
-   m5 = (b->state==ST_L || b->state==ST_A) ? lb : G5_ACQ_HZ;
-   if (b->state==ST_L) {
+   m5 = ((b->state==ST_L || b->state==ST_A) && !fo) ? lb : G5_ACQ_HZ;
+   if (b->state==ST_L && !fo) {
       c0 = fbin(b, -(lb+0.5f*b->obwc));
       c1 = fbin(b, lb+0.5f*b->obwc);
    }
@@ -1079,16 +1198,45 @@ static void evaluate(struct bafc_CH *b, int segm)
    if (c1>j) c1 = j;
    if (c0<k0+1) c0 = k0+1;
    if (c1>k1-1) c1 = k1-1;
+   /* foreign: not inside the locked hump (that is d[0]'s band) */
+   x0 = fo ? fbin(b, -(lb+0.5f*b->obwc)) : 1;
+   x1 = fo ? fbin(b, lb+0.5f*b->obwc) : 0;
    kpk = -1;
    best = 0.0f;
    for (j = c0; j<=c1; j++) {
       if (!(b->bx[j]>=b->bx[j-1] && b->bx[j]>b->bx[j+1]) || b->bx[j]<=best) continue;
+      if (j>=x0 && j<=x1) continue;
       if (prominence(b, j)<PROM_K*b->bx[j]) continue;
       best = b->bx[j];
       kpk = j;
    }
+   if (kpk>=0 && b->state==ST_A && !fo
+       && fabsf(b->afc+binf(b, kpk)-b->home)>=fabsf(b->jabs-b->home)+PREF_HZ) {
+      /* ACQUIRE, the strongest hump lies clearly farther from home than the
+         jump target (it would be ignored, see loop()): a significant hump at
+         the target, at most PREF_DB below it, confirms the target (bursts of
+         a second sonde overlapping in time). The target's boxcar maxima lie
+         up to OBW80/2 off its centre (RS41: two peaks +-1.1 kHz over a dip at
+         the centre). An image or second source nearer home than the real
+         sonde gets no such help: the strongest hump wins as before */
+      float ra = lb+0.5f*b->obwc/OBWC_MUL;
+      int ka = -1, a0 = fbin(b, -ra), a1 = fbin(b, ra);
+      float ba = 0.0f;
+      if (a0<c0) a0 = c0;
+      if (a1>c1) a1 = c1;
+      for (j = a0; j<=a1; j++) {
+         if (!(b->bx[j]>=b->bx[j-1] && b->bx[j]>b->bx[j+1]) || b->bx[j]<=ba) continue;
+         if (prominence(b, j)<PROM_K*b->bx[j]) continue;
+         ba = b->bx[j];
+         ka = j;
+      }
+      if (ka>=0 && ka!=kpk && ba>=PREF_K*best && ba>=sgk*b->hsh[ka]/b->hsig[ka]) {
+         kpk = ka;
+         best = ba;
+      }
+   }
    if (kpk<0) {
-      ev(b, "eval st=%c cls=%c dur=%.3f n=%d acc=0 rej=G5 afc=%+.0f", stc(b->state), clc(b->cls), dur, n, b->afc);
+      ev(b, "%s st=%c cls=%c dur=%.3f n=%d acc=0 rej=G5 afc=%+.0f", evn, stc(b->state), clc(b->cls), dur, n, b->afc);
       return;
    }
    /* valleys toward neighbouring humps: the estimate's region [vl, vr] */
@@ -1174,16 +1322,16 @@ static void evaluate(struct bafc_CH *b, int segm)
    absf = b->afc+e;
    /* gates */
    shthr = SH_ACQ;
-   if (b->state==ST_L || ((b->state==ST_A || b->state==ST_H) && fabsf(e)<=lb)) {
+   if (!fo && (b->state==ST_L || ((b->state==ST_A || b->state==ST_H) && fabsf(e)<=lb))) {
       shthr = SH_TRACK;
    }
    if (dur<MIN_DUR) rej = '2';
    else if (sh<shthr) rej = '3';
    else if (obw<OBW_MIN || obw>OBW_MAX || share3>SHARE3_MAX) rej = '4';
-   else if (fabsf(absf)>(float)b->W+((b->state==ST_L || b->state==ST_A) ? lb : G5_ACQ_HZ)) {
+   else if (fabsf(absf)>(float)b->W+m5) {
       rej = '5';   /* the NCO itself stays within +-W (move() clamps) */
    }
-   else if (b->state!=ST_L && !(b->state==ST_A && fabsf(e)<=lb)) {
+   else if (fo || (b->state!=ST_L && !(b->state==ST_A && fabsf(e)<=lb))) {
       if (blacklisted(b, absf)) rej = '6';
    }
    if (bafc_verbose) {
@@ -1194,12 +1342,17 @@ static void evaluate(struct bafc_CH *b, int segm)
          snprintf(vs, sizeof(vs), " vl=%+.0f vr=%+.0f", vl>k0 ? b->afc+binf(b, vl) : -99999.0f,
                   vr<k1 ? b->afc+binf(b, vr) : 99999.0f);
       }
-      if (rej) ev(b, "eval st=%c cls=%c dur=%.3f snr=%.1f obw=%.1fk pk=%.2f e=%+.0f abs=%+.0f acc=0 rej=G%c afc=%+.0f%s",
-            stc(b->state), clc(b->cls), dur, shdb, obw/1000.0f, share3, e, absf, rej, b->afc, vs);
-      else ev(b, "eval st=%c cls=%c dur=%.3f snr=%.1f obw=%.1fk pk=%.2f e=%+.0f abs=%+.0f acc=1 afc=%+.0f rate=%+.2f%s",
-            stc(b->state), clc(b->cls), dur, shdb, obw/1000.0f, share3, e, absf, b->afc, b->rate*60.0f/1000.0f, vs);
+      if (rej) ev(b, "%s st=%c cls=%c dur=%.3f snr=%.1f obw=%.1fk pk=%.2f e=%+.0f abs=%+.0f acc=0 rej=G%c afc=%+.0f%s",
+            evn, stc(b->state), clc(b->cls), dur, shdb, obw/1000.0f, share3, e, absf, rej, b->afc, vs);
+      else ev(b, "%s st=%c cls=%c dur=%.3f snr=%.1f obw=%.1fk pk=%.2f e=%+.0f abs=%+.0f acc=1 afc=%+.0f rate=%+.2f%s",
+            evn, stc(b->state), clc(b->cls), dur, shdb, obw/1000.0f, share3, e, absf, b->afc, b->rate*60.0f/1000.0f, vs);
    }
    if (rej) return;
+   if (fo) {
+      b->t_facc = b->now;
+      foreign(b, absf, 10.0f*log10f(sh));
+      return;
+   }
    b->t_eacc = b->now;
    b->lastdur = dur;
    classify(b, dur);
@@ -1208,36 +1361,36 @@ static void evaluate(struct bafc_CH *b, int segm)
 
 /* ----------------------------------------------------------- segmentation */
 
-static void pushpend(struct bafc_CH *b)
+static void pushpend(struct bafc_CH *b, struct bdet *d)
 {
    int j;
    float *slot;
-   if (b->npend==NOFF) {    /* oldest pending block joins the burst */
-      for (j = b->k0; j<=b->k1; j++) b->S[j] += b->pend[j];
-      b->nacc++;
-      memmove(b->pend, b->pend+b->N, sizeof(float)*(size_t)b->N*(NOFF-1));
-      b->npend--;
+   if (d->npend==NOFF) {    /* oldest pending block joins the burst */
+      for (j = b->k0; j<=b->k1; j++) d->S[j] += d->pend[j];
+      d->nacc++;
+      memmove(d->pend, d->pend+b->N, sizeof(float)*(size_t)b->N*(NOFF-1));
+      d->npend--;
    }
-   slot = b->pend+(size_t)b->npend*b->N;
+   slot = d->pend+(size_t)d->npend*b->N;
    for (j = b->k0; j<=b->k1; j++) slot[j] = b->P[j];
-   b->npend++;
+   d->npend++;
 }
 
-static void flushpend(struct bafc_CH *b)
+static void flushpend(struct bafc_CH *b, struct bdet *d)
 {
    int i, j;
-   for (i = 0; i<b->npend; i++) {
-      for (j = b->k0; j<=b->k1; j++) b->S[j] += b->pend[(size_t)i*b->N+j];
-      b->nacc++;
+   for (i = 0; i<d->npend; i++) {
+      for (j = b->k0; j<=b->k1; j++) d->S[j] += d->pend[(size_t)i*b->N+j];
+      d->nacc++;
    }
-   b->npend = 0;
+   d->npend = 0;
 }
 
-static void startacc(struct bafc_CH *b)
+static void startacc(struct bafc_CH *b, struct bdet *d)
 {
-   memset(b->S, 0, sizeof(float)*(size_t)b->N);
-   b->nacc = 0;
-   b->npend = 0;
+   memset(d->S, 0, sizeof(float)*(size_t)b->N);
+   d->nacc = 0;
+   d->npend = 0;
 }
 
 /* ON time before the first segment evaluation of a long ON run */
@@ -1253,64 +1406,67 @@ static double seg1(const struct bafc_CH *b)
    return SEG1_S;
 }
 
-static void segment(struct bafc_CH *b, float q, float thon, float thoff)
+/* d[0] drives the loop (t_burst, segment boundaries for housekeeping);
+   d[1] (foreign, class unknown) starts its segments like IDLE */
+static void segment(struct bafc_CH *b, struct bdet *d, float q, float thon, float thoff)
 {
-   switch (b->seg) {
+   int prim = d==&b->d[0];
+   switch (d->seg) {
    case SG_OFF:
       if (q>thon) {
-         if (++b->oncnt>=NON) {         /* burst start; first ON block dropped */
-            b->seg = SG_ON;
-            b->oncnt = b->offcnt = 0;
-            b->t_on = b->now-(double)NON*b->tblk;
-            b->t_seg = b->t_on;
-            b->nseg = 0;
-            b->t_burst = b->now;
-            startacc(b);
-            pushpend(b);
+         if (++d->oncnt>=NON) {         /* burst start; first ON block dropped */
+            d->seg = SG_ON;
+            d->oncnt = d->offcnt = 0;
+            d->t_on = b->now-(double)NON*b->tblk;
+            d->t_seg = d->t_on;
+            d->nseg = 0;
+            if (prim) b->t_burst = b->now;
+            startacc(b, d);
+            pushpend(b, d);
          }
       }
-      else b->oncnt = 0;
+      else d->oncnt = 0;
       break;
    case SG_ON:
-      b->t_burst = b->now;
-      pushpend(b);
+      if (prim) b->t_burst = b->now;
+      pushpend(b, d);
       if (q<thoff) {
-         if (++b->offcnt>=NOFF) {       /* the NOFF confirmation blocks are dropped */
-            b->seg = SG_WAIT;
-            b->offcnt = b->oncnt = 0;
-            b->npend = 0;
-            b->waitblk = 0;
-            b->t_off = b->now-(double)NOFF*b->tblk;
+         if (++d->offcnt>=NOFF) {       /* the NOFF confirmation blocks are dropped */
+            d->seg = SG_WAIT;
+            d->offcnt = d->oncnt = 0;
+            d->npend = 0;
+            d->waitblk = 0;
+            d->t_off = b->now-(double)NOFF*b->tblk;
          }
       }
-      else b->offcnt = 0;
-      if (b->seg==SG_ON && b->now-b->t_seg>=(b->nseg ? SEG_S : seg1(b))) {
+      else d->offcnt = 0;
+      if (d->seg==SG_ON && b->now-d->t_seg>=(d->nseg ? SEG_S : (prim ? seg1(b) : SEG1_S))) {
          /* continuous signal: evaluate a segment, start the next one */
-         flushpend(b);
-         evaluate(b, 1);
-         b->segjust = 1;
-         startacc(b);
-         b->t_seg = b->now;
-         b->nseg++;
-         b->offcnt = 0;
+         flushpend(b, d);
+         evaluate(b, d, 1);
+         if (prim) b->segjust = 1;
+         startacc(b, d);
+         d->t_seg = b->now;
+         d->nseg++;
+         d->offcnt = 0;
       }
       break;
    case SG_WAIT:
-      b->waitblk++;
+      d->waitblk++;
       if (q>thon) {
-         if (++b->oncnt>=NON) {         /* fragment: same burst continues */
-            b->seg = SG_ON;
-            b->oncnt = b->offcnt = 0;
-            b->t_burst = b->now;
-            pushpend(b);
+         if (++d->oncnt>=NON) {         /* fragment: same burst continues */
+            d->seg = SG_ON;
+            d->oncnt = d->offcnt = 0;
+            if (prim) b->t_burst = b->now;
+            pushpend(b, d);
             break;
          }
       }
-      else b->oncnt = 0;
-      if ((double)b->waitblk*b->tblk>=MERGE_S) {
-         b->seg = SG_OFF;
-         b->oncnt = 0;
-         evaluate(b, 0);
+      else d->oncnt = 0;
+      if ((double)d->waitblk*b->tblk>=MERGE_S) {
+         d->seg = SG_OFF;
+         d->oncnt = 0;
+         evaluate(b, d, 0);
       }
       break;
    }
@@ -1322,7 +1478,7 @@ static void segment(struct bafc_CH *b, float q, float thon, float thoff)
    the line search every 8 updates (16 blocks) as before */
 static void lines_block(struct bafc_CH *b, float persist)
 {
-   int j, i, k0 = b->k0, k1 = b->k1, protect;
+   int j, i, k0 = b->k0, k1 = b->k1, protect, ob0, ob1;
    float ag, ai, n0 = b->n0, ph = 0.5f*b->obwc;
    b->goff++;
    ag = b->goff<(long)(GEMA/2.0f) ? 1.0f/(float)b->goff : 2.0f/GEMA;
@@ -1334,10 +1490,16 @@ static void lines_block(struct bafc_CH *b, float persist)
       b->ind[j] += ((float)hot-b->ind[j])*ai;
    }
    if (b->goff%8) return;
-   /* lines still there? forget after 60 s unseen */
+   /* lines still there (hot and present, see PRES_K)? forget after 60 s
+      unseen */
    for (i = 0; i<b->nln; i++) {
       int jj = fbin(b, b->ln[i].f-b->afc);
-      if (jj>=k0 && jj<=k1 && b->G[jj]>LINE_K*n0*b->hsh[jj]) b->ln[i].seen = b->now;
+      if (jj>k0 && jj<k1 && b->G[jj]>LINE_K*n0*b->hsh[jj]) {
+         float pr = b->pres[jj];
+         if (b->pres[jj-1]>pr) pr = b->pres[jj-1];
+         if (b->pres[jj+1]>pr) pr = b->pres[jj+1];
+         if (pr>=PRES_KEEP) b->ln[i].seen = b->now;
+      }
       if (b->now-b->ln[i].seen>LINE_FORGET_S) {
          ev(b, "line- f=%+.0f", b->ln[i].f);
          b->ln[i] = b->ln[--b->nln];
@@ -1345,12 +1507,17 @@ static void lines_block(struct bafc_CH *b, float persist)
          b->maskdirty = 1;
       }
    }
-   /* new lines: persistent, narrow, not on the tracked sonde */
+   /* new lines: persistent, present in single blocks, narrow, inside the
+      observed band, not on the tracked sonde */
    protect = (b->state==ST_A || b->state==ST_L);
-   for (j = k0+1; j<k1; j++) {
+   ob0 = fbin(b, -(float)b->W-DET_EDGE_HZ-b->afc);
+   ob1 = fbin(b, (float)b->W+DET_EDGE_HZ-b->afc);
+   if (ob0<k0+1) ob0 = k0+1;
+   if (ob1>k1-1) ob1 = k1-1;
+   for (j = ob0; j<=ob1; j++) {
       float pk, thr, d, lg0, lgl, lgr, den, f;
       int a, c, hw;
-      if (b->ind[j]<persist || b->mask[j]) continue;
+      if (b->ind[j]<persist || b->pres[j]<PRES_MIN || b->mask[j]) continue;
       if (!(b->G[j]>=b->G[j-1] && b->G[j]>b->G[j+1])) continue;
       if (protect && fabsf(binf(b, j))<=ph) continue;
       pk = b->G[j];
@@ -1416,11 +1583,19 @@ static void housekeeping(struct bafc_CH *b)
 {
    /* never move inside a burst; a continuous signal (no gap) only at a
       segment boundary */
-   if (b->seg!=SG_OFF && !b->segjust) return;
+   if (b->d[0].seg!=SG_OFF && !b->segjust) return;
    b->segjust = 0;
    if (b->state==ST_A && b->now-b->t_conf>CONF_S) {
       /* G6: the jump was not confirmed (single false burst or a tap image) */
-      blacklist(b, b->jabs);
+      if (b->jpref) {   /* see PREF_HOLD_S */
+         int i, k = 0;
+         for (i = 0; i<MAXNP; i++) if (b->np[i].until<b->np[k].until) k = i;
+         b->np[k].f = b->jabs;
+         b->np[k].until = b->now+PREF_HOLD_S;
+         b->jpref = 0;
+         ev(b, "noprefer f=%+.0f s=%.0f", b->jabs, PREF_HOLD_S);
+      }
+      else blacklist(b, b->jabs);
       b->state = b->prevstate;
       move(b, b->pre, "revert");
    }
@@ -1465,7 +1640,7 @@ static void shapedump(struct bafc_CH *b)
    }
 }
 
-static void evaluate(struct bafc_CH *b, int segm);
+static void evaluate(struct bafc_CH *b, struct bdet *d, int segm);
 
 /* dead or collapsed input (see COLL_LVL): nothing is learned, the loop
    clock stops, a burst cut by the stall is dropped (one that had ended and
@@ -1473,12 +1648,12 @@ static void evaluate(struct bafc_CH *b, int segm);
 static void freeze(struct bafc_CH *b, int dead)
 {
    if (!b->frz) {
-      if (b->seg==SG_WAIT) evaluate(b, 0);
+      if (b->d[0].seg==SG_WAIT) evaluate(b, &b->d[0], 0);
       b->frz = 1;
       b->frzt = 0.0;
       b->frzcoll = 0.0;
-      b->seg = SG_OFF;
-      b->oncnt = b->offcnt = b->npend = b->nacc = 0;
+      detreset(&b->d[0]);
+      detreset(&b->d[1]);
       ev(b, "freeze in=%s st=%c afc=%+.0f", dead ? "dead" : "collapsed", stc(b->state), b->afc);
    }
    b->tfrz += (double)b->tblk;
@@ -1495,11 +1670,47 @@ static void freeze(struct bafc_CH *b, int dead)
    }
 }
 
+/* line-robust trimmed mean of the per-bin SNR over [lo, hi] (Hz re the
+   NCO, top 3 % of the unmasked bins dropped) and its ON/OFF thresholds;
+   0 if fewer than 8 bins */
+static int detq(struct bafc_CH *b, float lo, float hi, float *q, float *thon, float *thoff)
+{
+   int d0 = fbin(b, lo), d1 = fbin(b, hi), ntop, M, j, i, k;
+   float sum, topv[MAXN/32+2];
+   if (d0<b->k0) d0 = b->k0;
+   if (d1>b->k1) d1 = b->k1;
+   M = 0;
+   for (j = d0; j<=d1; j++) if (!b->mask[j]) M++;
+   if (M<8) return 0;
+   ntop = (int)ceilf(TRIM*(float)M);
+   if (ntop>MAXN/32+1) ntop = MAXN/32+1;
+   for (i = 0; i<ntop; i++) topv[i] = -1e30f;
+   sum = 0.0f;
+   for (j = d0; j<=d1; j++) {
+      float v;
+      if (b->mask[j]) continue;
+      v = b->P[j]*b->inv[j]-1.0f;
+      sum += v;
+      if (v>topv[ntop-1]) {          /* keep the ntop largest, sorted */
+         k = ntop-1;
+         while (k>0 && topv[k-1]<v) {
+            topv[k] = topv[k-1];
+            k--;
+         }
+         topv[k] = v;
+      }
+   }
+   for (i = 0; i<ntop; i++) sum -= topv[i];
+   *q = sum/(float)(M-ntop);
+   *thon = q0(M)+ONK/sqrtf((float)M);
+   *thoff = q0(M)+OFFK/sqrtf((float)M);
+   return 1;
+}
+
 static void block(struct bafc_CH *b)
 {
-   int N = b->N, k0 = b->k0, k1 = b->k1, j, M, k, i, dead;
-   float a, q, sum, thon, thoff, lo, hi, n0;
-   float topv[MAXN/32+2];
+   int N = b->N, k0 = b->k0, k1 = b->k1, j, dead, quiet, stuck;
+   float a, q, sum, thon, thoff, lo, hi, wlo, whi, edge, n0;
    dead = b->blkdead;
    b->blkdead = 0;
    b->now = (double)b->n/(double)b->outrate-b->tfrz;
@@ -1548,60 +1759,46 @@ static void block(struct bafc_CH *b)
    if (b->blk<WARMBLK || n0<=0.0f) return;
    /* detection band: the window (IDLE/ACQUIRE/HOLD) or the locked hump,
       never beyond the own band +-(W + DET_EDGE) */
+   edge = (float)b->W+DET_EDGE_HZ;
+   whi = (float)b->W+0.5f*b->obwc-b->afc;
+   wlo = -(float)b->W-0.5f*b->obwc-b->afc;
+   if (whi>edge-b->afc) whi = edge-b->afc;
+   if (wlo<-edge-b->afc) wlo = -edge-b->afc;
    if (b->state==ST_L) {
       hi = 0.5f*b->obwc+lockband(b);
       lo = -hi;
+      if (hi>edge-b->afc) hi = edge-b->afc;
+      if (lo<-edge-b->afc) lo = -edge-b->afc;
    }
    else {
-      hi = (float)b->W+0.5f*b->obwc-b->afc;
-      lo = -(float)b->W-0.5f*b->obwc-b->afc;
+      hi = whi;
+      lo = wlo;
    }
-   if (hi>(float)b->W+DET_EDGE_HZ-b->afc) hi = (float)b->W+DET_EDGE_HZ-b->afc;
-   if (lo<-(float)b->W-DET_EDGE_HZ-b->afc) lo = -(float)b->W-DET_EDGE_HZ-b->afc;
-   {
-      int d0 = fbin(b, lo), d1 = fbin(b, hi), ntop;
-      if (d0<k0) d0 = k0;
-      if (d1>k1) d1 = k1;
-      M = 0;
-      for (j = d0; j<=d1; j++) if (!b->mask[j]) M++;
-      if (M<8) {
-         housekeeping(b);
-         return;
+   if (!detq(b, lo, hi, &q, &thon, &thoff)) {
+      housekeeping(b);
+      return;
+   }
+   segment(b, &b->d[0], q, thon, thoff);
+   /* LOCKED: d[1] watches the whole window (foreign sondes; the line map
+      learns only while both detectors are OFF) */
+   if (b->state==ST_L && detq(b, wlo, whi, &q, &thon, &thoff)) {
+      segment(b, &b->d[1], q, thon, thoff);
+   }
+   if (b->state!=ST_L) detreset(&b->d[1]);
+   quiet = b->d[0].seg==SG_OFF && (b->state!=ST_L || b->d[1].seg==SG_OFF);
+   stuck = (b->d[0].seg!=SG_OFF && b->now-b->d[0].t_on>STUCK_S && b->now-b->t_eacc>STUCK_S)
+      || (b->state==ST_L && b->d[1].seg!=SG_OFF && b->now-b->d[1].t_on>STUCK_S
+          && b->now-b->t_facc>STUCK_S);
+   if ((b->blk&1)==0 && b->blkmove!=b->blk) {   /* not across an NCO move */
+      float ai = 2.0f*b->tblk/LINE_TAU_S;
+      for (j = k0; j<=k1; j++) {   /* line presence over all blocks (PRES_K) */
+         b->pres[j] += ((b->P[j]*b->inv[j]>PRES_K ? 1.0f : 0.0f)-b->pres[j])*ai;
       }
-      /* line-robust trimmed mean of the per-bin SNR (top 3 % dropped) */
-      ntop = (int)ceilf(TRIM*(float)M);
-      if (ntop>MAXN/32+1) ntop = MAXN/32+1;
-      for (i = 0; i<ntop; i++) topv[i] = -1e30f;
-      sum = 0.0f;
-      for (j = d0; j<=d1; j++) {
-         float v;
-         if (b->mask[j]) continue;
-         v = b->P[j]*b->inv[j]-1.0f;
-         sum += v;
-         if (v>topv[ntop-1]) {          /* keep the ntop largest, sorted */
-            k = ntop-1;
-            while (k>0 && topv[k-1]<v) {
-               topv[k] = topv[k-1];
-               k--;
-            }
-            topv[k] = v;
-         }
-      }
-      for (i = 0; i<ntop; i++) sum -= topv[i];
-      q = sum/(float)(M-ntop);
-      thon = q0(M)+ONK/sqrtf((float)M);
-      thoff = q0(M)+OFFK/sqrtf((float)M);
+      if (stuck) lines_block(b, LINE_PERSIST_STUCK);   /* deadlock guard (see STUCK_S) */
+      else if (quiet) lines_block(b, LINE_PERSIST);
    }
-   segment(b, q, thon, thoff);
-   if (b->seg!=SG_OFF && b->now-b->t_on>STUCK_S && b->now-b->t_eacc>STUCK_S
-       && (b->blk&1)==0) {
-      lines_block(b, LINE_PERSIST_STUCK);   /* deadlock guard (see STUCK_S) */
-   }
-   if (b->seg==SG_OFF) {
-      if ((b->blk&1)==0) lines_block(b, LINE_PERSIST);
-      if ((b->state==ST_I || b->state==ST_H) && b->now-b->t_burst>ADAPT_QUIET_S
-          && b->blk>(long)AEMA && (b->blk&3)==0) adapt_block(b);
-   }
+   if (quiet && (b->state==ST_I || b->state==ST_H) && b->now-b->t_burst>ADAPT_QUIET_S
+       && b->blk>(long)AEMA && (b->blk&3)==0) adapt_block(b);
    housekeeping(b);
 }
 
