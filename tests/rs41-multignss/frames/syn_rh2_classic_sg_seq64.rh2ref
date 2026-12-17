@@ -1,0 +1,24 @@
+# Reference RH2 [%RH] per frame: rs1729/RS a696210 demod/mod/rs41mod --rawhex --ptu2, with a local print patch
+# only (RH2, the pressure it used and the RH2 value before limiting, 4 decimals). rs1729 limits RH2 to 0..100.
+# rs1729 drops the PTU of a frame with a bad block and gets no usable altitude from a 0x7B without fix, so for
+# those frames (see the .hex header) the value comes from a twin frame that carries the position sondemod uses
+# instead: the previous frame position, or no position block at all while there has been no position yet.
+# frame  RH2  pressure_used_hPa (-1 = none)  RH2_before_limiting
+4046 12.3995 -1.0000 12.3995
+4047 11.8002 -1.0000 11.8002
+4048 11.2012 178.6496 11.2012
+4049 10.5993 171.7440 10.5993
+4050 9.9999 165.1053 9.9999
+4051 9.3995 158.7231 9.3995
+4052 8.8006 158.7231 8.8006
+4053 8.1988 146.6896 8.1988
+4054 7.5991 141.0193 7.5991
+4055 100.0000 135.5684 103.9930
+4056 0.0000 130.3280 -1.9999
+4057 5.7991 125.2902 5.7991
+4058 0.0399 120.4472 0.0399
+4059 4.5998 115.7914 4.5998
+4060 3.9981 115.7914 3.9981
+4061 100.0000 107.0127 100.0120
+4062 2.7984 102.8761 2.7984
+4063 0.0000 98.8994 -0.0308

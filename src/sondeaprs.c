@@ -70,6 +70,10 @@ struct sondeaprs_EXTDATA sondeaprs_extdata = {-1L, 0L, 0.0, 0.0, -1L, -1L, -1L, 
 
 struct sondeaprs_GNSSX * sondeaprs_pgnssx = 0;
 
+char sondeaprs_hyglim = 0;
+
+double sondeaprs_hygraw = (double)X2C_max_real;
+
 struct sondeaprs__D2 sondeaprs_beacontimes[20];
 
 
@@ -337,6 +341,29 @@ static void wrgnssx(char s[], uint32_t s_len,
 } /* end wrgnssx() */
 
 
+static int32_t hygtenths(double v)
+/* RS41 RH2 humidity [%] rounded to 0.1 (half away from zero), as a whole
+   number of tenths. Done in double: FixToStr cuts its float argument, so
+   FixToStr(v+0.05) can come out 0.1 low, and -0.03 would print "-0.0". */
+{
+   if (v<0.0) return -(int32_t)(0.5-v*10.0);
+   return (int32_t)(v*10.0+0.5);
+} /* end hygtenths() */
+
+
+static void tenthstostr(int32_t n, char s[], uint32_t s_len)
+/* n tenths as [-]i.d */
+{
+   uint32_t m;
+   uint32_t i;
+   i = 0UL;
+   m = (uint32_t)n;
+   if (n<0L) m = (uint32_t)-n;
+   gxadd(s, s_len, &i, "%s%u.%u", n<0L ? "-" : "", (unsigned)(m/10UL),
+                (unsigned)(m%10UL));
+} /* end tenthstostr() */
+
+
 static void wrcsv(uint32_t sattime, const char typstr[],
                 uint32_t typstr_len, char objname[],
                 uint32_t objname_len, double lat, double long0,
@@ -356,6 +383,7 @@ static void wrcsv(uint32_t sattime, const char typstr[],
                 double vrms)
 {
    int32_t fd;
+   int32_t hn;
    uint32_t j;
    uint32_t i;
    char h[4096];
@@ -495,10 +523,25 @@ static void wrcsv(uint32_t sattime, const char typstr[],
             aprsstr_FixToStr((float)hp, 3UL, h, 4096ul);
             aprsstr_Append(s, 4096ul, h, 4096ul);
          }
-         if (hyg>0.1 && hyg<=100.0) {
+         if ((hyg>0.1 || (sondeaprs_hyglim && hyg>=0.0)) && hyg<=100.0) {
             aprsstr_Append(s, 4096ul, ",\"h\":", 6ul);
-            aprsstr_FixToStr((float)hyg, 2UL, h, 4096ul);
+            if (sondeaprs_hyglim) {
+               /* RH2: rounded to 0.1 like rs1729 (FixToStr cuts) */
+               tenthstostr(hygtenths(hyg), h, 4096ul);
+            }
+            else aprsstr_FixToStr((float)hyg, 2UL, h, 4096ul);
             aprsstr_Append(s, 4096ul, h, 4096ul);
+            if ((sondeaprs_hyglim && sondeaprs_hygraw>(-1000.0))
+                && sondeaprs_hygraw<1000.0) {
+               /* only if still outside 0..100 after rounding to 0.1, so
+                  "hraw" is always < 0 or > 100 */
+               hn = hygtenths(sondeaprs_hygraw);
+               if (hn<0L || hn>1000L) {
+                  aprsstr_Append(s, 4096ul, ",\"hraw\":", 9ul);
+                  tenthstostr(hn, h, 4096ul);
+                  aprsstr_Append(s, 4096ul, h, 4096ul);
+               }
+            }
          }
          if (sondeaprs_extdata.tmphum>(-100.0)
                    && sondeaprs_extdata.tmphum<100.0) {

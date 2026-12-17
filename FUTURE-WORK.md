@@ -13,6 +13,7 @@ This fork (`YogySK/dxlAPRS`) adds extended JSON output fields for the YogyTracke
 - `fstate`: the raw low byte of the 0x79 status flags, not an enumeration. Bit 0 = in flight, bit 1 = descent, so 0 = ground, 1 = ascent, 3 = descent; other bits can be set as well, so consumers must test bits 0 and 1.
 - `bk` (burst-kill armed)
 - `tmphum` → `ptu.th` (humidity sensor temperature)
+- `ptu.h` humidity: RH2 by default, limited to 0..100; `ptu.hraw` (value before limiting) only when it is outside 0..100 after rounding to 0.1. See "RS41 Humidity" below
 - `cal` (calibration percent)
 - RS41 never emits `hrms`/`vrms` (sondemod passes -1/0 for it). Those keys come only from the RS92 GPS solution.
 
@@ -83,6 +84,38 @@ Frames that carry a CRC-good 0x82 or 0x83 block (exact lengths as above) get new
 - `-v` adds ` DOP(V/H/T):0.77/0.49/0.44` after the 0x82 UTC time.
 - Implementation: `decoders41()` fills a per-frame `struct sondeaprs_GNSSX` and points `sondeaprs_pgnssx` at it only around its own `senddata()` call. `wrcsv()` appends the keys only while that pointer is set, so other sonde types cannot pick up stale values.
 
+### RS41 Humidity: RH2 by default, `-H` for the old formula (sondemod.c, sondeaprs.c)
+The old RS41 humidity read too high because it left out the pressure correction of the sensor model. Against rs1729 `rs41mod --ptu2` (RH2) on 958 PTU frames of a private new-format RS41-SGP recording (8–14 km) it was +3.4 %RH on average (+2.6 to +4.7). RH2 is now the default for every RS41 (classic and multi-GNSS frames, SG/SGP/SGM).
+- **Model** (DF9DQ ra-firmware `rs41metrology.c`, which the old formula also came from; the same model as rs1729 `--ptu2`):
+  - capacitance C from the two reference capacitors (cal 0x45/0x49) and normalised: Cp = (C/C0 − 1)·k (cal 0x75/0x79);
+  - pressure correction: Cp −= Σj Btj(Tp)·(bj·p/(1+bj·p) − bj·Cp^j/(1+bj)), j = 0..2, p in bar, bj at cal 0x2A6 (3 floats), Btj = cubic in Tp with coefficients at cal 0x2BA (3×4 floats);
+  - RH at the sensor = 7×6 polynomial in Cp and Tp = (Trh − 20)/180 (cal 0x7D), with Trh = sensor temperature plus its calibration polynomial (cal 0x135);
+  - RH = RH at the sensor × es(Trh)/es(T), with es the Hyland–Wexler (1983) saturation pressure over water.
+- **Differences from the old formula:** the old formula had no pressure correction, which explains most of the bias. It also took es at the sensor temperature without its calibration polynomial, and applied the ra-firmware "correction magic" to the temperature (effect below 0.01 K).
+- **Pressure:**
+  - RS41-SGP: the measured pressure.
+  - RS41-SG/SGM, or SGP before its pressure calibration is complete: from the GNSS altitude of the same frame, as rs1729 does (issue #63). The 0x7A PTU block comes before 0x7B/0x82, so `rs41framealt()` looks ahead with the same block walk.
+  - Altitude → pressure: U.S. Standard Atmosphere 1976 layers (0/11/20/32/47 km). The approximation, as in rs1729:
+    - the WGS84 ellipsoid height is used as geopotential height. Geoid about +45 m in central Europe (≈ −0.5 % pressure low down); geometric vs geopotential height ≈ 20 m at 11 km and 140 m at 30 km (up to ≈ 2 %);
+    - the real atmosphere is not the standard one: several % off. On the recording above the derived pressure was +3.3 % (+2.1 to +3.6 %) off the measured one.
+  - The effect on RH2 is small: on the same 958 frames, RH2 with the altitude-derived pressure differs from RH2 with the measured pressure by +0.03 %RH on average (at most 0.05). What matters is that the correction is applied, not the exact pressure.
+  - Frame without its own position (bad 0x7B/0x82 CRC, or no fix): the last altitude of this sonde is used if it is at most 30 frames old. Only a frame at least as new as the saved one replaces it, so a late, out-of-order frame uses its own altitude but does not move the saved one back. Otherwise there is no pressure: the correction is skipped and rs1729's empirical term (T + 40)/12 is added below −40 °C. rs1729 itself drops the PTU of a frame with a bad block, so these frames have no rs1729 counterpart.
+- **Availability:** RH2 needs the calibration subframes of the old formula (3, 4 and 7–20, i.e. up to 0x14) plus 0x2A–0x2E (42–46). rs1729 needs 3–19 (up to 0x13) and 42–46 for RH2; sondemod also waits for 0x14 through the sensor-temperature check it shares with the old formula. In a sequential cycle 0x14 follows 0x13 directly, so this costs one frame at most (one cycle if exactly that frame is lost). After switch-on, humidity therefore appears only once subframes 42–46 have arrived (≈ 25 s later than with the old formula in a sequential cycle).
+- **Output (also fixes defect B8, "RH emitted only for 0.1 < RH ≤ 100"):**
+  - JSON `ptu.h` is limited to 0..100 (as rs1729 does) and rounded to 0.1 (half away from zero, in double precision). The old output cut it to 0.1 instead.
+  - 0 ≤ h ≤ 0.1 is now written too.
+  - New key `ptu.hraw`: the value before limiting, rounded the same way, only when that rounded value is outside 0..100 (e.g. `"h":100.0,"hraw":104.0`). So `hraw` is always below 0 or above 100: a raw 100.02 gives `"h":100.0` without `hraw`, and a raw −0.03 gives `"h":0.0` without `hraw`. Before, values above 100 were dropped from the JSON.
+  - No value is output when it is NaN or outside ±1000, or when the sensor temperature Trh comes out below 100 K (only possible with a corrupt 0x135 polynomial; it would otherwise give 0 %RH).
+  - APRS beacon and CSV keep their filters (0.1 < h ≤ 100), so they now carry 100 for supersaturated readings and still skip 0.
+  - `-v` prints the limited value. `ptu.th` is unchanged: the sensor temperature without its calibration polynomial, as before.
+- **`-H`** restores the old formula. With it, JSON and `-v` output are byte-identical to fork master 863336c. This was checked on the 1117-frame recording, on a copy patched to RS41-SG, on the public real fixtures and on every test case.
+- **Validation** (local; the private recording is not in the repository, only these aggregates):
+  - Against rs1729 a696210 `--ptu2` (patched only to print 4 decimals), 958 frames: full-precision difference −0.003 %RH mean, sd 0.002, max |Δ| 0.006 (by band: 8–10 km −0.006, 10–12 km −0.002, 12–14 km −0.001). The JSON (0.1 steps) gives mean |Δ| 0.024, max 0.055, and equals rs1729's own `"humidity"` in 931 of 958 frames (the others by 0.1).
+  - Same recording patched to RS41-SG (pressure from altitude in both decoders): max |Δ| 0.006.
+  - All other JSON keys and the `-v` output (RH column masked) are byte-identical to 863336c on the recording, the SG copy, the public real fixtures and every test case.
+  - `tests/rs41-multignss` has two synthetic 64-frame cases (classic RS41-SG with the pressure from the altitude, new-format SGP with measured pressure) whose calibration was invented for the test (its README lists the origin of every value). There sondemod agrees with rs1729 `--ptu2` within 0.005 %RH before limiting on all 36 RH2 frames. They also cover the altitude fallback, frames without any pressure, the limits and `hraw`.
+- **Licences:** dxlAPRS is GPL-2.0-or-later. rs1729/RS is GPL-3.0, so no code was taken from it; it was only run as the reference. ra-firmware is BSD-3-Clause (Copyright (c) 2017, einergehtnochrein). The RH2 code was written for this fork from the published method (sources in the comment above `rs41satvp()`).
+
 ### YogyFeeder Pipeline (separate repo)
 - `satdb[]` per-satellite signal levels: parsed, forwarded to YogyTracker
 - `xdata[]` raw auxiliary frames: parsed (xdata, xdata1, xdata2), forwarded
@@ -97,6 +130,12 @@ Frames that carry a CRC-good 0x82 or 0x83 block (exact lengths as above) get new
 - **GNSS SV list**: done, see `gnss.sv` above. The Galileo range is 33–72 (E01–40), not "33–68", and BeiDou is 105–168 (C01–64). Still open: what the 4-bit per-SV value means (it is not a dB level), and whether the DOP words lag or use a subset during fast descent (one public descent frame reads 8–15 % above the used-set geometry).
 - **Not decoded on purpose**: the 0x96 tag (a keyed MAC), and the configuration/status items (firmware, 9-character subtype, QFE, subframe 0x32 health values, 0x79 error log, heater PWM). Those change classic output and need their own switch.
 - **`gpsok`/`tok` flags**: a frame whose 0x82 is missing or bad still repeats the previous time, with lat/long 0 and unset alt/speed/dir/climb, exactly like a classic frame without 0x7B/0x7C.
+
+### RS41 Humidity: open
+- **RS41-SGM short PTU block 0x7F**, used in cryptoMode 1–2 (C4), is still not decoded, so those SGMs have no humidity at all. RH2 would apply unchanged, with the pressure taken from the altitude.
+- **Ozone partial pressure** (C6) still uses sondemod's own crude altitude → pressure formula even on RS41-SGP. It could use the measured pressure, or `isapres()`.
+- **Sensor temperature in the JSON:** `ptu.th` stays uncorrected for compatibility. The corrected value (Trh) is not emitted.
+- **The empirical no-pressure term** (from rs1729) applies only when no altitude has been seen for 30 frames. It is a rough stand-in for the pressure correction.
 
 ### DFM Humidity
 DFM radiosondes have humidity sensors but do NOT transmit calibration coefficients. The factory calibration is stored on EEPROM and only available to GRAW ground station software. No open-source decoder can decode DFM humidity from the radio telemetry alone.

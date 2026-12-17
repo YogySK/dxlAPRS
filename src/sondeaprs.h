@@ -71,6 +71,17 @@ struct sondeaprs_GNSSX {
 
 extern struct sondeaprs_GNSSX * sondeaprs_pgnssx;
 
+/* RS41 humidity with the default RH2 model: decoders41() passes it to
+   senddata() already limited to 0..100 and sets these two only around that
+   call (reset afterwards, so other sonde types and -H are unaffected).
+   hyglim: the JSON "h" is also written for 0 <= h <= 0.1 (otherwise only
+   0.1 < h <= 100, as before); hygraw: the value before limiting when it
+   was outside 0..100 (X2C_max_real otherwise), written as "hraw" if it is
+   still outside 0..100 after rounding to 0.1. */
+extern char sondeaprs_hyglim;
+
+extern double sondeaprs_hygraw;
+
 extern struct sondeaprs_EXTDATA sondeaprs_extdata;
 
 #define sondeaprs_VERSION "sondemod 1.37b"

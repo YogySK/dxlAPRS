@@ -1,0 +1,195 @@
+UDP:127.0.0.1:PORT
+R41  is new 
+Cal:[+--------------------------------------------------] X9200100 4000 ----  crc err 
+--- no EGM96 data - only raw Sonde Altitudes
+-100000.00m egm96 correction? check file WW15MGH.DAC
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++-------------------------------------------------] X9200100 4001 ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++------------------------------------------------] X9200100 4002 TxTime=0 ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++-----------------------------------------------] X9200100 4003 ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++----------------------------------------------] X9200100 4004 ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++---------------------------------------------] X9200100 4005 ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++--------------------------------------------] X9200100 4006 t=0.5C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++-------------------------------------------] X9200100 4007 t=-1.1C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++------------------------------------------] X9200100 4008 t=-2.7C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++-----------------------------------------] X9200100 4009 t=-4.4C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++----------------------------------------] X9200100 4010 t=-6.0C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++---------------------------------------] X9200100 4011 t=-7.6C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++--------------------------------------] X9200100 4012 t=-9.3C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++-------------------------------------] X9200100 4013 t=-10.9C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++------------------------------------] X9200100 4014 t=-12.5C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++-----------------------------------] X9200100 4015 t=-14.1C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++----------------------------------] X9200100 4016 t=-15.7C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++---------------------------------] X9200100 4017 t=-17.4C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++--------------------------------] X9200100 4018 t=-19.0C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++++-------------------------------] X9200100 4019 t=-20.6C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++++------------------------------] X9200100 4020 t=-22.2C h=28.6% th=-19.2C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++++++-----------------------------] X9200100 4021 t=-23.9C h=28.0% th=-20.9C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++++++----------------------------] X9200100 4022 t=-25.5C h=27.5% th=-22.5C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++++++++---------------------------] X9200100 4023 t=-27.1C h=26.9% th=-24.1C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++++++++--------------------------] X9200100 4024 t=-28.7C h=26.3% th=-25.8C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++++++++++-------------------------] X9200100 4025 t=-30.4C h=25.7% th=-27.4C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++++++++++------------------------] X9200100 4026 t=-32.0C h=25.1% th=-29.0C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++++++++++++-----------------------] X9200100 4027 t=-33.6C h=24.5% th=-30.6C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++++++++++++----------------------] X9200100 4028 t=-35.2C h=23.9% th=-32.3C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++++++++++++++---------------------] X9200100 4029 t=-36.9C h=23.4% th=-33.9C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++++++++++++++--------------------] X9200100 4030 t=-38.5C h=22.8% th=-35.5C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++++++++++++++++-------------------] X9200100 4031 t=-40.1C h=22.2% th=-37.1C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++++++++++++++++------------------] X9200100 4032 t=-41.8C h=21.8% th=-38.8C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++++++++++++++++++-----------------] X9200100 4033 [RS41-SG] t=-43.4C h=21.4% th=-40.4C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++++++++++++++++++----------------] X9200100 4034 [RS41-SG] t=-45.0C h=21.0% th=-42.0C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++++++++++++++++++++---------------] X9200100 4035 [RS41-SG] t=-46.6C h=20.6% th=-43.6C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++++++++++++++++++++--------------] X9200100 4036 [RS41-SG] t=-48.3C h=20.2% th=-45.3C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++++++++++++++++++++++-------------] X9200100 4037 [RS41-SG] t=-49.9C h=19.8% th=-46.9C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++++++++++++++++++++++------------] X9200100 4038 [RS41-SG] t=-51.5C h=19.4% th=-48.5C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++++++++++++++++++++++++-----------] X9200100 4039 [RS41-SG] t=-53.1C h=19.0% th=-50.1C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++++++++++++++++++++++++----------] X9200100 4040 [RS41-SG] t=-54.8C h=18.6% th=-51.8C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++++++++++++++++++++++++++---------] X9200100 4041 [RS41-SG] t=-56.4C h=18.2% th=-53.4C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++++++++++++++++++++++++++--------] X9200100 4042 [RS41-SG] t=-58.0C h=17.8% th=-55.0C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++++++++++++++++++++++++++++-------] X9200100 4043 [RS41-SG] t=-58.0C h=17.2% th=-55.0C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++++++++++++++++++++++++++++------] X9200100 4044 [RS41-SG] t=-58.0C h=16.5% th=-55.0C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++++++++++++++++++++++++++++++-----] X9200100 4045 [RS41-SG] t=-58.0C h=15.9% th=-55.0C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++++++++++++++++++++++++++++++----] X9200100 4046 [RS41-SG] t=-58.0C h=15.3% th=-55.0C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++++++++++++++++++++++++++++++++---] X9200100 4047 [RS41-SG] t=-58.0C h=14.6% th=-55.0C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++++++++++++++++++++++++++++++++--] X9200100 4048 [RS41-SG] t=-58.0C h=16.4% th=-55.0C 48.19800 17.20600 12500.0m  15.77km/h 277.4deg 6.5m/s Sats:9
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[++++++++++++++++++++++++++++++++++++++++++++++++++-] X9200100 4049 [RS41-SG] t=-58.0C h=15.8% th=-55.0C 48.19900 17.20800 12750.0m  15.77km/h 277.4deg 6.5m/s Sats:9
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 Cal:[+++++++++++++++++++++++++++++++++++++++++++++++++++] X9200100 4050 TxOff=0 [RS41-SG] t=-58.0C h=15.2% th=-55.0C 48.20000 17.21000 13000.0m  15.77km/h 277.4deg 6.5m/s Sats:9
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 X9200100 4051 [RS41-SG] t=-58.0C h=14.6% th=-55.0C 48.20100 17.21200 13250.0m  15.78km/h 277.4deg 6.5m/s Sats:9
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 X9200100 4052 [RS41-SG] t=-58.0C h=14.0% th=-55.0C ----  crc err 
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 X9200100 4053 TxTime=0 [RS41-SG] t=-58.0C h=13.4% th=-55.0C 48.20300 17.21600 13750.0m  15.78km/h 277.4deg 6.5m/s Sats:9
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 X9200100 4054 [RS41-SG] t=-58.0C h=12.8% th=-55.0C 48.20400 17.21800 14000.0m  15.78km/h 277.4deg 6.5m/s Sats:9
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 X9200100 4055 [RS41-SG] t=-58.0C h=114.0% th=-55.0C 48.20500 17.22000 14250.0m  15.78km/h 277.4deg 6.5m/s Sats:9
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 X9200100 4056 [RS41-SG] t=-58.0C h=2.8% th=-55.0C 48.20600 17.22200 14500.0m  15.78km/h 277.4deg 6.5m/s Sats:9
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 X9200100 4057 [RS41-SG] t=-58.0C h=11.0% th=-55.0C 48.20700 17.22400 14750.0m  15.78km/h 277.4deg 6.5m/s Sats:9
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 X9200100 4058 [RS41-SG] t=-58.0C h=5.0% th=-55.0C 48.20800 17.22600 15000.0m  15.78km/h 277.4deg 6.5m/s Sats:9
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 X9200100 4059 [RS41-SG] t=-58.0C h=9.8% th=-55.0C 48.20900 17.22800 15250.0m  15.78km/h 277.4deg 6.5m/s Sats:9
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 X9200100 4060 [RS41-SG] t=-58.0C h=9.2% th=-55.0C 0.00000 0.00000 0.0m  21.61km/h 330.0deg 5.0m/s Sats:9
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 X9200100 4061 [RS41-SG] t=-58.0C h=110.0% th=-55.0C 48.21100 17.23200 15750.0m  15.78km/h 277.4deg 6.5m/s Sats:9
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 X9200100 4062 [RS41-SG] t=-58.0C h=8.0% th=-55.0C 48.21200 17.23400 16000.0m  15.78km/h 277.4deg 6.5m/s Sats:9
+no tx without <mycall>
+UDP:127.0.0.1:PORT
+R41 X9200100 4063 [RS41-SG] t=-58.0C h=5.1% th=-55.0C 48.21300 17.23600 16250.0m  15.78km/h 277.4deg 6.5m/s Sats:9
+no tx without <mycall>

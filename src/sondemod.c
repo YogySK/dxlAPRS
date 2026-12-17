@@ -268,6 +268,9 @@ struct CONTEXTR4 {
    int32_t txtime;
    char calibdata[816];
    SET51 calibok;
+   char rhaltok; /* rhalt valid: last GNSS altitude seen with PTU (RH2) */
+   uint32_t rhaltfn; /* its frame number */
+   double rhalt;
 };
 /*
        ozon_id_ser           : ARRAY[0..8] OF CHAR;
@@ -454,6 +457,8 @@ static char sendmhzfromsdr;
 
 static char dfmswap;
 
+static char rs41rhold; /* -H: RS41 humidity with the pre-RH2 formula */
+
 static struct sondeaprs_XDATA xdatablock;
 
 static uint16_t CRCTAB[256];
@@ -635,6 +640,7 @@ static void Parms(void)
    sondeaprs_expire = 0UL;
    dfmswap = 0;
    sendmhzfromsdr = 0;
+   rs41rhold = 0;
    leapseconds = 18L;
    sondeaprs_axudpdests = 0;
    sondeaprs_jsondests = 0;
@@ -867,6 +873,7 @@ r>", 55ul);
             sondeaprs_verb2 = 1;
          }
          else if (h[1U]=='M') sendmhzfromsdr = 1;
+         else if (h[1U]=='H') rs41rhold = 1;
          else if (h[1U]=='L') {
             osi_NextArg(h, 1024ul);
             i = 0UL;
@@ -927,6 +934,10 @@ nde not more, 0=off (needs -P) (-G 15)", 88ul);
                osi_WrStrLn(" -g <seconds>   GPS to utc correction (leapsecond\
 s) (if not from sonde) (18)", 77ul);
                osi_WrStrLn(" -h             help", 21ul);
+               osi_WrStrLn(" -H             RS41 humidity with the old formula (no p\
+ressure correction,", 76ul);
+               osi_WrStrLn("                  about +3 %RH high), as before RH2 b\
+ecame the default", 71ul);
                osi_WrStrLn(" -I <mycall>    Sender of Object Callsign -I OE0A\
 AA if not sent by \'sondeudp\'", 78ul);
                osi_WrStrLn(" -J <x.x.x.x:destport>  send decoded data in (ld)\
@@ -3614,13 +3625,232 @@ static SET51 _cnst4 = {0x001FFF98UL,0x00000000UL};
 static SET51 _cnst3 = {0x00000000UL,0x000007E2UL};
 static SET51 _cnst2 = {0x00000078UL,0x00000000UL};
 
+/*------ RS41 humidity "RH2" (default; -H keeps the old formula) ------------
+   Own code, written for this fork from the published method (nothing
+   copied). Sources:
+   - sensor model and calibration layout: DF9DQ ra-firmware,
+     github.com/einergehtnochrein/ra-firmware src/rs41/rs41metrology.c
+     (BSD-3-Clause, Copyright (c) 2017, einergehtnochrein), the same
+     source as the old formula below: capacitance from the two reference
+     capacitors (cal 0x45/0x49), normalised
+     Cp = (C/C0 - 1)*k (cal 0x75/0x79), a pressure correction of Cp with the
+     vectors at cal 0x2A6 (3 floats) and 0x2BA (3x4 floats), the 7x6
+     polynomial in Cp and Tp = (Trh-20)/180 (cal 0x7D), then the ratio of
+     the saturation pressures at the sensor and at the air temperature.
+     The old formula is this model without the pressure correction, so it
+     reads too high at low pressure and temperature (about +3 %RH).
+   - rs1729 RS demod/mod/rs41mod.c --ptu2 served only as the reference
+     to validate against (GPL-3.0, no code taken). As there, the sensor
+     temperature Trh with its calibration polynomial
+     (cal 0x135) is used for Tp and for the saturation ratio (ra-firmware
+     uses the uncalibrated one in the ratio); the pressure is the measured
+     one on RS41-SGP, else from the GNSS altitude through the standard
+     atmosphere (rs1729 issue #63); with no pressure at all the Cp
+     correction is skipped and the same empirical term as rs1729 is added
+     below -40 C.
+   - saturation vapour pressure over water: Hyland and Wexler (1983).
+   - pressure from altitude: U.S. Standard Atmosphere 1976. */
+
+#define sondemod_GMR 3.4163195E-2
+/* g0*M/R* of the U.S. Standard Atmosphere 1976 [K/m] */
+
+static double rs41satvp(double tc)
+/* saturation water vapour pressure over plane liquid water [Pa] at tc [C]:
+   Hyland, R.W. and A. Wexler (1983), ASHRAE Transactions 89(2A),
+   500-519. Only ratios are used. */
+{
+   double t;
+   t = tc+273.15;
+   if (t<100.0) return 0.0;
+   return exp(((((-5.8002206E+3)/t+1.3914993)-4.8640239E-2*t)
+                +4.1764768E-5*t*t)-1.4452093E-8*t*t*t+6.5459673*log(t));
+} /* end rs41satvp() */
+
+
+static double isapres(double h)
+/* pressure [hPa] of the U.S. Standard Atmosphere 1976 at altitude h [m].
+   As in rs1729, the GNSS (WGS84 ellipsoid) altitude is used as if it were
+   geopotential height; see FUTURE-WORK.md for the size of the error. */
+{
+   double pb;
+   double lb;
+   double tb;
+   double hb;
+   if (h>47000.0) {
+      hb = 47000.0;
+      tb = 270.65;
+      lb = 0.0;
+      pb = 1.109063;
+   }
+   else if (h>32000.0) {
+      hb = 32000.0;
+      tb = 228.65;
+      lb = 2.8E-3;
+      pb = 8.680187;
+   }
+   else if (h>20000.0) {
+      hb = 20000.0;
+      tb = 216.65;
+      lb = 1.E-3;
+      pb = 54.74889;
+   }
+   else if (h>11000.0) {
+      hb = 11000.0;
+      tb = 216.65;
+      lb = 0.0;
+      pb = 226.3206;
+   }
+   else {
+      hb = 0.0;
+      tb = 288.15;
+      lb = (-6.5E-3);
+      pb = 1013.25;
+   }
+   if (lb==0.0) return pb*exp(-(sondemod_GMR*(h-hb)/tb));
+   return pb*pow(1.0+lb*(h-hb)/tb, -(sondemod_GMR/lb));
+} /* end isapres() */
+
+
+static char rs41framealt(const char rxb[], uint32_t rxb_len,
+                double * alt)
+/* GNSS altitude [m, WGS84 ellipsoid] of this frame from its 0x7B or 0x82
+   block. Walks the blocks exactly like decoders41() (from 57, stops at the
+   first bad CRC or at 0x76) and decodes them like posrs41(), so the PTU
+   block, which comes first, can use the position of its own frame.
+   FALSE without such a block, without a fix (ECEF 0) or outside
+   -500..50000 m (posrs41() zeroes those positions). */
+{
+   uint32_t len;
+   uint32_t p;
+   char typ;
+   double lon;
+   double lat;
+   double z;
+   double y;
+   double x;
+   p = 57UL;
+   for (;;) {
+      if (p+4UL>=rxb_len-1) break;
+      typ = rxb[p];
+      ++p;
+      len = (uint32_t)(uint8_t)rxb[p]+2UL;
+      ++p;
+      if (p+len>=rxb_len-1) break;
+      if (!crcrs(rxb, rxb_len, (int32_t)p, (int32_t)(p+len))) break;
+      if ((typ=='{' && p<(rxb_len-1)-18UL) || (typ=='\202' && len==40UL)) {
+         x = (double)getint32(rxb, rxb_len, p)*0.01;
+         y = (double)getint32(rxb, rxb_len, p+4UL)*0.01;
+         z = (double)getint32(rxb, rxb_len, p+8UL)*0.01;
+         if (x==0.0 && y==0.0 && z==0.0) return 0;
+         wgs84r(x, y, z, &lat, &lon, alt);
+         return *alt>=(-500.0) && *alt<=50000.0;
+      }
+      if (typ=='v') break;
+      p += len;
+   }
+   return 0;
+} /* end rs41framealt() */
+
+static SET51 _cnstrh2 = {0x001FFF98UL,0x00007C00UL};
+/* RH2 needs calibration subframes 3,4,7..20 like the old formula plus
+   0x2A..0x2E (pressure correction vectors at 0x2A6 and 0x2BA) */
+
+static char rh2rs41(pCONTEXTR4 pc, const uint32_t meas[], double t,
+                double tu, double p, double * rh)
+/* relative humidity over water [%] with the RH2 model (see above), not
+   limited to 0..100. meas[3..5]: humidity channel (measurement, reference
+   1, reference 2); t: air temperature [C]; tu: humidity sensor temperature
+   without its calibration polynomial [C] (JSON "th"); p: pressure [hPa],
+   <= 0 if unknown. FALSE if calibration or inputs are not usable. */
+{
+   uint32_t k;
+   uint32_t j;
+   double esrh;
+   double es;
+   double u;
+   double l;
+   double b;
+   double pbar;
+   double corr;
+   double tpk;
+   double cpj;
+   double cp;
+   double c0;
+   double f;
+   double tp;
+   double trh;
+   if (!setinset(pc->calibok, _cnstrh2, 52UL)) return 0;
+   if (meas[5U]==meas[4U]) return 0;
+   c0 = (double)getcal(pc, 117UL);
+   if (c0==0.0) return 0;
+   /* sensor temperature with its calibration polynomial (0x135, 6) */
+   trh = tu;
+   f = 1.0;
+   for (j = 0UL; j<=5UL; j++) {
+      trh = trh+f*(double)getcal(pc, 309UL+j*4UL);
+      f = f*tu;
+   } /* end for */
+   tp = (trh-20.0)/180.0;
+   /* capacitance from the references (0x45, 0x49), normalised */
+   f = ((double)meas[3U]-(double)meas[4U])/((double)meas[5U]-(double)
+                meas[4U]);
+   cp = ((((double)getcal(pc, 69UL)+((double)getcal(pc,
+                73UL)-(double)getcal(pc, 69UL))*f)/c0)-1.0)*(double)
+                getcal(pc, 121UL);
+   if (p>0.0) {
+      /* pressure correction: sum over j of
+         Bt_j(Tp) * (b_j*p/(1+b_j*p) - b_j*Cp^j/(1+b_j)), p in bar,
+         b_j at 0x2A6, Bt_j(Tp) = cubic in Tp with coefficients at 0x2BA */
+      pbar = p*1.E-3;
+      corr = 0.0;
+      cpj = 1.0;
+      for (j = 0UL; j<=2UL; j++) {
+         l = 0.0;
+         tpk = 1.0;
+         for (k = 0UL; k<=3UL; k++) {
+            l = l+(double)getcal(pc, 698UL+(j*4UL+k)*4UL)*tpk;
+            tpk = tpk*tp;
+         } /* end for */
+         b = (double)getcal(pc, 678UL+j*4UL);
+         corr = corr+l*(b*pbar/(1.0+b*pbar)-b*cpj/(1.0+b));
+         cpj = cpj*cp;
+      } /* end for */
+      cp = cp-corr;
+   }
+   /* 7x6 matrix at 0x7D: sum of m[j][k]*Cp^j*Tp^k */
+   u = 0.0;
+   cpj = 1.0;
+   for (j = 0UL; j<=6UL; j++) {
+      tpk = 1.0;
+      for (k = 0UL; k<=5UL; k++) {
+         u = u+(double)getcal(pc, 125UL+(j*6UL+k)*4UL)*cpj*tpk;
+         tpk = tpk*tp;
+      } /* end for */
+      cpj = cpj*cp;
+   } /* end for */
+   if (p<=0.0 && t<(-40.0)) u = u+(t+40.0)/12.0;
+   /* no pressure at all: empirical term as in rs1729 */
+   es = rs41satvp(t);
+   esrh = rs41satvp(trh);
+   if (es<=0.0 || esrh<=0.0) return 0;
+   /* both checked: a Trh below 100 K (corrupt 0x135) gives no value,
+      not 0 %RH */
+   *rh = (u*esrh)/es;
+   return *rh==*rh && fabs(*rh)<1000.0;
+} /* end rh2rs41() */
+
+
 static void ptu41(pCONTEXTR4 pc, uint32_t pb, uint32_t len,
                 const char rxb[], uint32_t rxb_len, double * tmp,
                  double * pres, double * humid,
-                double * tmphum)
+                double * tmphum, double palt, double * humraw)
+/* palt: pressure [hPa] from the GNSS altitude for RH2, <= 0 if unknown;
+   humraw: RH2 value before it is limited to 0..100 */
 {
    uint32_t j;
    uint32_t i;
+   double rh;
+   double prh;
    float hc;
    float th;
    float hum;
@@ -3711,7 +3941,19 @@ static void ptu41(pCONTEXTR4 pc, uint32_t pb, uint32_t len,
          *tmphum = (double)X2C_max_real;
       }
       /*- hum */
-      if (fabs(*tmphum)<100.0 && fabs(*tmp)<100.0) {
+      if ((!rs41rhold && fabs(*tmphum)<100.0) && fabs(*tmp)<100.0) {
+         /* RH2: measured pressure (SGP) if there is one, else palt */
+         prh = palt;
+         if (*pres>0.1 && *pres<2000.0) prh = *pres;
+         if (rh2rs41(pc, meas, *tmp, *tmphum, prh, &rh)) {
+            *humraw = rh;
+            if (rh<0.0) rh = 0.0;
+            else if (rh>100.0) rh = 100.0;
+            *humid = rh;
+         }
+      }
+      else if (fabs(*tmphum)<100.0 && fabs(*tmp)<100.0) {
+         /* -H: the old formula, unchanged */
          th = (float)*tmphum;
          f = th;
          f1 = 1.0f;
@@ -3791,6 +4033,9 @@ static void decoders41(const char rxb[], uint32_t rxb_len,
    pCONTEXTR4 pc1;
    pCONTEXTR4 pc;
    double vBatt;
+   double rhpres;
+   double rhalt;
+   double humraw;
    double tmphum;
    double humidity;
    double pressure;
@@ -3818,6 +4063,7 @@ static void decoders41(const char rxb[], uint32_t rxb_len,
    temperature = (double)X2C_max_real;
    pressure = (double)X2C_max_real;
    humidity = (double)X2C_max_real;
+   humraw = (double)X2C_max_real;
    sats = 0UL;
    txpower = 0UL;
    vBatt = 0.0;
@@ -3976,8 +4222,28 @@ static void decoders41(const char rxb[], uint32_t rxb_len,
       }
       else if (typ=='z') {
          if (pc && p<(rxb_len-1)-44UL) {
+            /* RH2 without a pressure sensor: pressure from the GNSS
+               altitude of this frame (its 0x7B/0x82 comes after 0x7A),
+               else from the last one of this sonde if at most 30 frames
+               old, else none. An older (out-of-order) frame uses its own
+               altitude but does not replace the saved one. */
+            rhpres = 0.0;
+            if (!rs41rhold) {
+               if (rs41framealt(rxb, rxb_len, &rhalt)) {
+                  if (!pc->rhaltok || frameno>=pc->rhaltfn) {
+                     pc->rhalt = rhalt;
+                     pc->rhaltfn = frameno;
+                     pc->rhaltok = 1;
+                  }
+                  rhpres = isapres(rhalt);
+               }
+               else if ((pc->rhaltok && frameno>=pc->rhaltfn)
+                && frameno-pc->rhaltfn<=30UL) {
+                  rhpres = isapres(pc->rhalt);
+               }
+            }
             ptu41(pc, p, len, rxb, rxb_len, &temperature, &pressure,
-                &humidity, &tmphum);
+                &humidity, &tmphum, rhpres, &humraw);
             if (sondeaprs_verb) {
                if (fabs(temperature)<100.0) {
                   osi_WrStr(" t=", 4ul);
@@ -4218,6 +4484,13 @@ static void decoders41(const char rxb[], uint32_t rxb_len,
          }
          sondeaprs_pgnssx = &gx;
       }
+      /* RH2 humidity is limited to 0..100: the JSON then keeps 0..0.1
+         too and adds "hraw" with the value before limiting (see
+         sondeaprs.h) */
+      if (!rs41rhold && fabs(humidity)<1000.0) {
+         sondeaprs_hyglim = 1;
+         if (humraw<0.0 || humraw>100.0) sondeaprs_hygraw = humraw;
+      }
       sondeaprs_senddata(lat, long0, heig, speed, dir, climb, 0.0, humidity,
                 temperature, ozonval, pc->ozonTemp, pc->ozonPumpMA,
                 pc->ozonBatVolt, (double)pc->mhz0, (-1.0), 0.0,
@@ -4227,6 +4500,8 @@ static void decoders41(const char rxb[], uint32_t rxb_len,
                 psatsigs, sdrblock, pc->utcref ? 0L : leapseconds,
                 xdatablock);
       sondeaprs_pgnssx = 0;
+      sondeaprs_hyglim = 0;
+      sondeaprs_hygraw = (double)X2C_max_real;
       pc->framesent = 1;
    }
 /*  IF verb THEN WrStrLn("") END;   */

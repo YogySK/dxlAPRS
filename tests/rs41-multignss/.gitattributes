@@ -2,3 +2,4 @@
 *.py text eol=lf
 *.md text eol=lf
 golden/* text eol=lf
+*.rh2ref text eol=lf
